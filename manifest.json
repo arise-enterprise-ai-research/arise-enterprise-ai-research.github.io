@@ -3,8 +3,8 @@
   "files": [
     {
       "path": ".github/workflows/pages.yml",
-      "sha256": "591bb1697b7fe8a5304119c82a4655a7c9fd7e9ce20709a3b53fd3048c225ff3",
-      "size": 3180
+      "sha256": "d3b662eb2a4ab936579e2b700d9b6b155a8935e08dd4dd83143b4b80f94d0e08",
+      "size": 3203
     },
     {
       "path": ".nojekyll",
