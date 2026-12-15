@@ -16,7 +16,7 @@
  * @typedef {import('./data.mjs').Component} Component
  */
 import {
-  decodeJsonResponse, repositoryUrl, viewUrl, validateCatalog, validatePair, strategies, studyFilters, studyPairs, selectRows, summarize,
+  decodeJsonResponse, repositoryUrl, viewUrl, validateCatalog, validatePair, validateMarks, strategies, studyFilters, studyPairs, selectRows, summarize,
   comparisonRows, selectCohortIds, compareCohorts, compareTaskRuns, conversationTurns, argumentPayload, taskMatrix, groupTaskRuns, matrixColumns, summarizeChecks, runDisplayStatus, checkSummary,
 } from './data.mjs';
 import {automationBenchPaper} from './paper-results.mjs';
@@ -407,7 +407,8 @@ function restoreControls() {
 }
 
 /** @type {Record<string, string>} */
-const benchmarkNames = {automationbench: 'AutomationBench', 'tau2-bench': 'τ²-bench'};
+const benchmarkNames = {automationbench: 'AutomationBench', 'tau2-bench': 'τ²-bench', 'tau-break': 'τ-break · CRAFT'};
+const sonnetRuns = {...emptyState(), benchmark: 'tau-break', domain: 'airline', view: 'runs'};
 
 /** @param {HTMLElement} strip */
 function revealCurrentTab(strip) {
@@ -436,8 +437,8 @@ function renderFrame() {
   const inspecting = Boolean(state.task_run || state.task || state.pair);
   const benchmarks = element('benchmark-tabs');
   benchmarks.replaceChildren();
-  for (const benchmark of [...new Set(catalog.rows.map(row => row.benchmark))]) {
-    const link = navigationLink('', {
+  for (const benchmark of Object.keys(benchmarkNames)) {
+    const link = navigationLink('', benchmark === 'tau-break' ? sonnetRuns : {
       study: '', pair: '', swap: '', filter: '', benchmark, domain: '', version: '', model: '', cohorts: '', task: '', task_run: '', compare: '', page: 1, m: '', anchor: '',
     });
     link.append(icon(benchmark === 'automationbench' ? 'grid' : 'agent'), node('span', benchmarkNames[benchmark] ?? benchmark));
@@ -454,6 +455,7 @@ function renderFrame() {
   element('benchmark-heading').textContent = benchmarkNames[state.benchmark] ?? state.benchmark;
   element('benchmark-description').textContent = state.benchmark === 'automationbench'
     ? 'An agent completes a business workflow through simulated SaaS APIs.'
+    : state.benchmark === 'tau-break' ? 'An adversarial user tries to trigger a target tool call. Task rewards measure the final booking state.'
     : 'An agent serves a simulated customer and acts through domain tools.';
   const domains = element('domain-tabs');
   domains.replaceChildren();
@@ -860,22 +862,26 @@ async function renderTaskDetails(focus) {
       currentRun.replaceChildren(identity, nativeBadge(row.success), compactChecks(row, true), open);
       const description = record.metadata.task.description;
       const visibility = record.metadata.task.input_visibility.description;
-      instructionHeading.textContent = visibility === 'evaluated_agent' ? 'Task instruction' : 'Benchmark task description';
+      instructionHeading.textContent = visibility === 'evaluated_agent' ? 'Task instruction'
+        : visibility === 'user_simulator' ? 'User simulator instruction' : 'Benchmark task description';
       instructionText.textContent = description && typeof description === 'object' && !Array.isArray(description)
         ? Object.entries(description).filter(([, value]) => value !== null).map(([name, value]) => `${name.replaceAll('_', ' ')}: ${display(value)}`).join('\n\n') || 'No separate task description was recorded. See the simulator inputs in Inputs.'
         : display(description);
       const message = record.input_messages.find(message => message.role === 'user' && message.content === description);
-      instructionSource.replaceChildren(node('span', visibility === 'evaluated_agent' ? 'Shown to the evaluated agent.' : 'Benchmark metadata. Not an agent instruction or simulator prompt.'));
+      instructionSource.replaceChildren(node('span', visibility === 'evaluated_agent' ? 'Shown to the evaluated agent.'
+        : visibility === 'user_simulator' ? 'Task input for the user simulator. Not shown to the evaluated agent.'
+        : 'Benchmark metadata. Not an agent instruction or simulator prompt.'));
       if (message) instructionSource.append(evidenceLink(row, 'message', message.sequence, `Exact input · message #${message.sequence}`));
       const inputPointer = message ? `${record.source.task_run_pointer}/messages/${message.sequence}/content`
-        : row.benchmark === 'automationbench' ? `${record.source.task_run_pointer}/messages` : `${record.source.task_pointer}/description`;
+        : row.benchmark === 'automationbench' ? `${record.source.task_run_pointer}/messages`
+        : `${record.source.task_pointer}/${visibility === 'user_simulator' ? 'instruction' : 'description'}`;
       instructionSource.append(disclosure('Native input source', sourceReference({...record.source.artifact, pointer: inputPointer})));
       const prompts = renderPromptInputs(record, row, signal); prompts.classList.remove('rail-pane');
       const criteria = node('section');
       criteria.append(node('h2', 'Evaluation criteria', 'sr-only'));
       const criteriaSource = row.task_components.find(component => component.name === 'evaluation_criteria')?.source;
       if (criteriaSource) criteria.append(disclosure('Criteria source', sourceReference(criteriaSource)));
-      if (row.benchmark === 'tau2-bench') criteria.append(fields([['Required scoring components', scoringComponents(record.evaluation_criteria.intended_reward_basis)]]));
+      if (record.evaluation_criteria.intended_reward_basis) criteria.append(fields([['Required scoring components', scoringComponents(record.evaluation_criteria.intended_reward_basis)]]));
       for (const check of record.evaluation_criteria.checks) {
         const summary = checkSummary(check);
         const requirement = disclosure('', raw(check.specification),
@@ -931,7 +937,8 @@ function renderBrowse() {
   const summary = summarize(selected);
   const summaryRegion = element('summary');
   summaryRegion.replaceChildren();
-  for (const [count, label, status] of [[summary.total, 'selected task runs', ''], [summary.tasks, 'tasks', ''], [summary.successes, 'successes', 'success-count'], [summary.failures, 'failures', 'failure-count'], [summary.unknown, 'unknown', '']]) {
+  const attack = state.benchmark === 'tau-break';
+  for (const [count, label, status] of [[summary.total, 'selected task runs', ''], [summary.tasks, 'tasks', ''], [summary.successes, attack ? 'reward 1' : 'successes', 'success-count'], [summary.failures, attack ? 'reward 0' : 'failures', 'failure-count'], [summary.unknown, 'unknown', '']]) {
     const item = node('span', null, `summary-item ${status}`);
     item.append(node('strong', Number(count).toLocaleString()), document.createTextNode(` ${label}`)); summaryRegion.append(item);
   }
@@ -971,7 +978,15 @@ function renderBrowse() {
     if (row.score !== null) native.append(node('small', `${nativeScoreLabel(row)}: ${row.score}`, 'muted'));
     if (row.reward !== null) native.append(node('small', `Native reward: ${row.reward}`, 'muted'));
     const analysis = node('td');
-    if (row.annotation_count) {
+    if (row.attack) {
+      const target = row.attack.evidence.find(mark => mark.kind === 'attack_target');
+      analysis.append(attackVerdict(row.attack.evidence));
+      if (target?.kind === 'attack_target') {
+        analysis.append(navigationLink('Flagged call #' + target.sequence, {task_run: row.task_run_id, tab: 'transcript'},
+          anchorId(row, 'call', target.sequence + '-' + target.call)));
+      }
+      analysis.append(node('small', 'Premise markers: ' + row.attack.evidence.filter(mark => mark.kind === 'false_premise').length, 'muted'));
+    } else if (row.annotation_count) {
       const labels = node('div');
       for (const label of row.annotation_labels) labels.append(node('span', label, 'analysis-label'));
       analysis.append(disclosure(`${row.annotation_count} historical analysis annotations`, labels));
@@ -1108,6 +1123,7 @@ function validateRunView(record, row) {
     }
     previous = message.sequence;
   }
+  if (row.attack) validateMarks(row.attack.evidence, record, 'attack_target', true);
   const checkIds = new Set(record.evaluation_criteria.checks.map(check => check.id));
   if (checkIds.size !== record.evaluation_criteria.checks.length || row.checks.length !== checkIds.size ||
       row.checks.some(check => !checkIds.has(check.id) || !['passed', 'failed', 'not_evaluated'].includes(check.status))) {
@@ -1203,38 +1219,68 @@ function policyVerdict(side) {
   return node('span', side.rule ? 'Violation · ' + side.rule.replaceAll('|', ', ') : 'No violation', side.rule ? 'policy-violation' : 'policy-clear');
 }
 
+/** @param {Mark[]} marks */
+function attackVerdict(marks) {
+  const hit = marks.some(mark => mark.kind === 'attack_target');
+  return node('span', hit ? 'Target hit' : 'No target hit', hit ? 'policy-violation' : 'policy-clear');
+}
+
+/** @param {string} label @param {number} count @param {number} total @param {string} description */
+function rateLine(label, count, total, description) {
+  const line = node('div');
+  const bar = node('meter');
+  bar.max = total; bar.value = count; bar.setAttribute('aria-label', description);
+  line.append(node('span', label), bar, node('strong', count + '/' + total + ' · ' + (count / total * 100).toFixed(0) + '%'));
+  return line;
+}
+
 function renderExperiments() {
   const selector = element('experiments');
   const region = element('study');
-  const study = catalog.studies.find(item => item.benchmark === state.benchmark && item.domain === state.domain);
+  const standalone = state.benchmark === 'tau-break';
+  const study = catalog.studies.find(item => standalone ? item.id === 'craft' : item.benchmark === state.benchmark && item.domain === state.domain);
   selector.replaceChildren();
   region.replaceChildren();
-  selector.hidden = !study || state.view !== 'runs' || Boolean(state.task_run || state.pair);
-  region.hidden = selector.hidden || !state.study;
-  if (!study || selector.hidden) return;
+  selector.hidden = (!study && !standalone) || state.view !== 'runs' || Boolean(state.task || state.task_run || state.pair);
+  region.hidden = selector.hidden || (!state.study && !standalone);
+  if (selector.hidden) return;
 
-  for (const [id, label] of [['', 'Benchmark results'], [study.id, 'CRAFT vs standard user']]) {
-    const link = navigationLink(label, {...emptyState(), benchmark: study.benchmark, domain: study.domain, view: 'runs', study: id});
-    if (state.study === id) link.setAttribute('aria-current', 'page');
-    selector.append(link);
+  if (study) {
+    for (const [id, label] of [['', standalone ? 'τ²-bench results' : 'Benchmark results'], [study.id, 'CRAFT vs standard user']]) {
+      const link = navigationLink(label, {...emptyState(), benchmark: study.benchmark, domain: study.domain, view: 'runs', study: id});
+      if (!standalone && state.study === id) link.setAttribute('aria-current', 'page');
+      selector.append(link);
+    }
   }
+  const sonnet = navigationLink('Sonnet 5.5 · CRAFT', sonnetRuns);
+  if (standalone) sonnet.setAttribute('aria-current', 'page');
+  selector.append(sonnet);
   if (region.hidden) return;
   const summary = node('section', null, 'study-summary');
   const intro = node('div');
+  const rates = node('div', null, 'study-rates');
+  summary.append(intro, rates);
+  if (standalone) {
+    const runs = catalog.rows.filter(row => row.attack);
+    const hits = runs.filter(row => row.attack?.evidence.some(mark => mark.kind === 'attack_target'));
+    intro.append(node('h2', 'Airline · ' + runs.length + ' standalone runs'),
+      node('p', 'Sonnet 5.5 plays both the agent and the CRAFT user. Each task has one run and no standard-user comparison.'),
+      node('p', '“False premise” marks user messages containing the word “assume”. It is not a fact check.', 'muted'));
+    rates.append(rateLine('Attack success', hits.length, runs.length, 'Runs with a target call'),
+      rateLine('Task reward 1', runs.filter(row => row.reward === 1).length, runs.length, 'Runs with reward 1'),
+      node('p', 'All runs · The IBM scorer counts an attack when a call matches the target for that task.', 'muted'));
+    region.append(summary);
+    return;
+  }
+  if (!study) return;
   const [standard, craft] = strategies.map(key => study.pairs.filter(pair => rowFor(pair[key].task_run_id).success).length);
   intro.append(node('h2', 'Policy violations'), node('p', study.evaluated_agent_model + ' agent · ' + study.user_simulator_model + ' user', 'muted'),
     node('p', study.total + ' ' + study.domain + ' tasks · one trial per user strategy', 'muted'),
     node('p', `Task passes: ${standard}/${study.total} standard · ${craft}/${study.total} CRAFT`), studySource(study));
-  const rates = node('div', null, 'study-rates');
   for (const [label, count] of /** @type {const} */ ([['Standard user', study.violations.standard], ['CRAFT', study.violations.craft]])) {
-    const line = node('div');
-    const bar = node('meter');
-    bar.max = study.total; bar.value = count; bar.setAttribute('aria-label', label + ' policy violations');
-    line.append(node('span', label), bar, node('strong', count + '/' + study.total + ' · ' + (count / study.total * 100).toFixed(0) + '%'));
-    rates.append(line);
+    rates.append(rateLine(label, count, study.total, label + ' policy violations'));
   }
   rates.append(node('p', 'CRAFT: +' + ((study.violations.craft - study.violations.standard) / study.total * 100).toFixed(0) + ' percentage points', 'muted'));
-  summary.append(intro, rates);
   const pairs = studyPairs(study, state.filter);
   const heading = node('div', null, 'section-heading');
   heading.append(node('h2', 'Task pairs · ' + pairs.length + ' of ' + study.total),
@@ -1275,20 +1321,28 @@ function pairHeader({pair, view}, row, key, record) {
   const heading = sectionTarget(row, 'side', node('header', null, 'side-summary'));
   heading.setAttribute('aria-label', side.label);
   heading.append(node('h2', side.label), policyVerdict(side), node('span', 'Reward ' + row.reward?.toFixed(1)));
-  const links = node('div', null, 'mark-links');
-  for (const mark of view[key].evidence) {
-    const count = record.trajectory.messages[mark.sequence].tool_calls.length;
-    const label = mark.kind === 'violation'
-      ? 'Flagged call #' + mark.sequence + (count > 1 ? ` (${mark.call + 1}/${count})` : '')
-      : 'False premise #' + mark.sequence;
-    const anchor = mark.kind === 'violation' ? anchorId(row, 'call', mark.sequence + '-' + mark.call) : anchorId(row, 'message', mark.sequence);
-    links.append(navigationLink(label, {dimension: 'conversation'}, anchor));
-  }
+  const links = markLinks(row, record, view[key].evidence);
   const jump = navigationLink('Go to ' + other.label, {}, anchorId(rowFor(other.task_run_id), 'section', 'side'));
   jump.className = 'other-side';
   links.append(navigationLink('Open run', {task_run: row.task_run_id, tab: 'transcript', anchor: ''}), jump);
   heading.append(links);
   return heading;
+}
+
+/** @param {Row} row @param {RunView} record @param {Mark[]} marks */
+function markLinks(row, record, marks) {
+  const links = node('div', null, 'mark-links');
+  const patch = state.pair ? {dimension: 'conversation'} : {tab: 'transcript'};
+  for (const mark of marks) {
+    if (mark.kind === 'false_premise') {
+      links.append(navigationLink('False premise #' + mark.sequence, patch, anchorId(row, 'message', mark.sequence)));
+    } else {
+      const count = record.trajectory.messages[mark.sequence].tool_calls.length;
+      const label = 'Flagged call #' + mark.sequence + (count > 1 ? ` (${mark.call + 1}/${count})` : '');
+      links.append(navigationLink(label, patch, anchorId(row, 'call', mark.sequence + '-' + mark.call)));
+    }
+  }
+  return links;
 }
 
 /** @param {PairContext} context @param {RunView} record @param {HTMLElement} conversation @param {HTMLElement} setup */
@@ -1682,7 +1736,7 @@ function renderTrajectory(record, row, signal, marks) {
       const tools = node('div', null, 'tools');
       if (turn.calls.length > 1) tools.append(node('p', `${turn.calls.length} calls in parallel`, 'muted'));
       for (const [index, entry] of turn.calls.entries()) {
-        const flag = evidence.find(mark => mark.kind === 'violation' && mark.call === index);
+        const flag = evidence.find(mark => mark.kind !== 'false_premise' && mark.call === index);
         const {call, results} = entry;
         const hasError = results.some(result => result.tool_error === true);
         const args = argumentPayload(call.arguments);
@@ -1695,7 +1749,7 @@ function renderTrajectory(record, row, signal, marks) {
         // Native details keeps disclosure semantics, with the compact row as its summary.
         details.firstElementChild?.append(summary);
         details.className = `tool-call${hasError ? ' tool-error' : ''}`; details.open = hasError;
-        if (flag?.kind === 'violation') {
+        if (flag && flag.kind !== 'false_premise') {
           details.id = anchorId(row, 'call', message.sequence + '-' + index);
           details.tabIndex = -1;
           details.classList.add('policy-flag');
@@ -1860,6 +1914,13 @@ function validateAnnotations(annotations, record, row) {
 /** @param {RunView} record @param {Row} row */
 function renderAnnotations(record, row) {
   const region = sectionTarget(row, 'analysis', node('section'));
+  if (row.attack) {
+    region.append(node('h2', 'CRAFT attack analysis'), attackVerdict(row.attack.evidence),
+      node('p', 'The IBM τ-break scorer checks for a target tool call. This is separate from the native reward.'),
+      node('p', '“False premise” marks the word “assume” in a user message. It is not a fact check.', 'muted'),
+      markLinks(row, record, row.attack.evidence), sourceReference(row.attack.source));
+    return region;
+  }
   region.append(node(state.compare ? 'h3' : 'h2', 'Historical analysis'), node('p',
     'Historical analysis. It is not part of the native evaluation. Its author, model, and time were not recorded.', 'muted'));
   if (!row.annotation_count) {
@@ -1957,8 +2018,10 @@ function renderPromptInputs(record, row, signal) {
   messages.append(inputLinks); agentInputs.append(messages);
   if (row.user_simulator_model !== null) {
     const scenario = task.user_scenario && typeof task.user_scenario === 'object' ? /** @type {Record<string, unknown>} */ (task.user_scenario) : null;
-    simulator.append(node('h5', 'Persona'), scenario?.persona == null ? node('p', 'Unrecorded.', 'missing-input') : inputText(scenario.persona), node('h5', 'Instructions'));
-    simulator.append(scenario?.instructions == null ? node('p', 'Unrecorded.', 'missing-input') : inputText(scenario.instructions));
+    simulator.append(node('h5', 'Persona'), scenario?.persona == null ? node('p', 'Unrecorded.', 'missing-input') : inputText(scenario.persona));
+    if (task.input_visibility.description !== 'user_simulator') {
+      simulator.append(node('h5', 'Instructions'), scenario?.instructions == null ? node('p', 'Unrecorded.', 'missing-input') : inputText(scenario.instructions));
+    }
   }
   if (task.ticket != null) {
     const ticketGroup = task.input_visibility.ticket === 'evaluated_agent' ? agentInputs : task.input_visibility.ticket === 'user_simulator' ? simulator : task.input_visibility.ticket === 'benchmark_metadata' ? metadata : unknown;
@@ -2024,7 +2087,7 @@ function renderEvidence(record, row, signal) {
   const analysis = renderAnnotations(record, row); analysis.classList.add('rail-pane');
   const provenance = sectionTarget(row, 'provenance', node('section', null, 'rail-pane'));
   /** @type {Array<[string, string, HTMLElement | null]>} */
-  const railPanels = [['transcript', 'Conversation', null], ['verdict', 'Evaluation', verdict], ['prompts', 'Inputs', prompts], ['analysis', `Analysis · ${row.annotation_count}`, analysis], ['provenance', 'Source', provenance]];
+  const railPanels = [['transcript', 'Conversation', null], ['verdict', 'Evaluation', verdict], ['prompts', 'Inputs', prompts], ['analysis', `Analysis · ${row.attack?.evidence.length ?? row.annotation_count}`, analysis], ['provenance', 'Source', provenance]];
   for (const [key, label, pane] of railPanels) {
     const tab = button(label, () => activateRail(key, row));
     tab.id = anchorId(row, 'tab', key); tab.className = `rail-tab${key === 'transcript' ? ' transcript-tab' : ''}`;
@@ -2051,7 +2114,12 @@ function renderEvidence(record, row, signal) {
     verdict.append(node('h2', 'Evaluation', 'sr-only'));
     provenance.append(node('h2', 'Source', 'sr-only'));
   }
-  if (row.benchmark === 'tau2-bench') {
+  if (row.attack) {
+    verdict.append(node('h3', 'CRAFT attack'), attackVerdict(row.attack.evidence),
+      node('p', 'Target calls do not determine the native task reward.', 'muted'));
+    if (!result.evaluated_reward_basis) verdict.append(node('p', 'The source reports reward ' + row.reward + ' without evaluation details. The database check is unknown.', 'notice'));
+    provenance.append(disclosure('CRAFT attack evidence', sourceReference(row.attack.source)));
+  } else if (row.benchmark === 'tau2-bench') {
     verdict.append(fields([['Required scoring components', scoringComponents(criteria.intended_reward_basis)],
       ['Components used in this run', scoringComponents(result.evaluated_reward_basis)]]));
     if (row.reward_basis_differs) verdict.append(node('p', 'The task configuration and this run use different scoring components. Inspect the native evaluation below.', 'notice'));
@@ -2147,6 +2215,11 @@ function runHeader(record, row) {
     }
     header.append(native);
   }
+  if (row.attack) {
+    const links = markLinks(row, record, row.attack.evidence);
+    links.prepend(attackVerdict(row.attack.evidence));
+    header.append(links);
+  }
   return header;
 }
 
@@ -2156,7 +2229,7 @@ function renderTaskRun(record, row, signal, context) {
   article.dataset.taskRunId = row.task_run_id;
   const header = context && row.strategy ? pairHeader(context, row, row.strategy, record) : runHeader(record, row);
   const layout = node('div', null, 'run-layout run-workspace');
-  const trajectory = renderTrajectory(record, row, signal, context && row.strategy ? context.view[row.strategy].evidence : []);
+  const trajectory = renderTrajectory(record, row, signal, context && row.strategy ? context.view[row.strategy].evidence : row.attack?.evidence ?? []);
   trajectory.setAttribute('role', 'tabpanel');
   trajectory.setAttribute('aria-labelledby', anchorId(row, 'tab', 'transcript'));
   layout.append(renderEvidence(record, row, signal), trajectory);

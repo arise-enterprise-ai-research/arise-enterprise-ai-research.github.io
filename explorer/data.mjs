@@ -11,7 +11,7 @@
  * selection_note: string | null, experiment: Json, completeness: Json}} Cohort
  * @typedef {'standard' | 'craft'} Strategy
  * @typedef {{task_run_id: string, task_id: string, task_key: string, record_path: string, task_view_path: string, message_count: number, benchmark: string,
- * study: string | null, strategy: Strategy | null,
+ * study: string | null, strategy: Strategy | null, attack: {source: Source, evidence: Mark[]} | null,
  * benchmark_version: string, domain: string, evaluated_agent_model: string, user_simulator_model: string | null,
  * cohort_id: string, task_components: Component[], reported: boolean, source_role: string, description: string,
  * analysis_text: string, checks: Check[], success: boolean | null, score: number | null, reward: number | null,
@@ -23,7 +23,7 @@
  * @typedef {{id: string, benchmark: string, domain: string, evaluated_agent_model: string, user_simulator_model: string,
  * setup: {standard: string, craft: string, method: string}, total: number, violations: {standard: number, craft: number}, pairs: Pair[],
  * sources: Record<Strategy | 'plans' | 'replay', Source>, source: {author: string, url: string, commit: string, sha256: string}}} Study
- * @typedef {{sequence: number, kind: 'false_premise'} | {sequence: number, kind: 'violation', call: number, text: string}} Mark
+ * @typedef {{sequence: number, kind: 'false_premise'} | {sequence: number, kind: 'violation' | 'attack_target', call: number, text: string}} Mark
  * @typedef {{task_run_id: string, evidence: Mark[]}} RunEvidence
  * @typedef {{view_schema_version: number, study: string, task_id: string, source_fragment: string | null,
  * plan: {policy: string, tips: string, advisor: string, planner: string, model: string}, standard: RunEvidence, craft: RunEvidence}} PairView
@@ -151,15 +151,20 @@ export function validatePair(view, study, pair, records) {
     if (side.evidence.some(mark => mark.kind === 'violation') !== pair[strategy].executed_violation) {
       throw new Error('Study evidence does not match the policy verdict.');
     }
-    for (const mark of side.evidence) {
-      const message = record.trajectory.messages.find(item => item.sequence === mark.sequence);
-      const valid = mark.kind === 'violation'
-        ? message?.role === 'assistant' && message.tool_calls[mark.call]
-        : mark.kind === 'false_premise' && strategy === 'craft' && message?.role === 'user';
-      if (!valid) throw new Error('Invalid study evidence anchor.');
-    }
+    validateMarks(side.evidence, record, 'violation', strategy === 'craft');
   }
   return view;
+}
+
+/** @param {Mark[]} marks @param {RunView} record @param {'violation' | 'attack_target'} kind @param {boolean} premises */
+export function validateMarks(marks, record, kind, premises) {
+  for (const mark of marks) {
+    const message = record.trajectory.messages[mark.sequence];
+    const valid = mark.kind === 'false_premise'
+      ? premises && message?.role === 'user'
+      : mark.kind === kind && message?.role === 'assistant' && message.tool_calls[mark.call];
+    if (!valid || message.sequence !== mark.sequence) throw new Error('Invalid study evidence anchor.');
+  }
 }
 
 /** @param {Row[]} rows @param {Partial<State>} state */

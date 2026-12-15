@@ -195,6 +195,7 @@ input[type="radio"] { width: 16px; height: 16px; min-height: 16px; accent-color:
 .task-runs-table th:first-child { width: 90px; }
 .task-runs-table th:nth-child(2) { width: 40%; }
 .task-runs-table td small { font-size: 11px; }
+.task-runs-table .policy-violation + a { display: block; margin-top: 4px; }
 .task-detail-tabs { margin-bottom: 20px; }
 .task-definition { max-width: 1080px; margin-bottom: 28px; }
 .task-definition .scoring-summary { margin-bottom: 16px; }
@@ -279,6 +280,7 @@ input[type="radio"] { width: 16px; height: 16px; min-height: 16px; accent-color:
 .run-title a:hover { color: var(--accent); }
 .run-header p { margin: 4px 0; font-size: 12px; }
 .run-header details { margin: 8px 0; }
+.run-header .mark-links { grid-column: 1 / -1; }
 .run-task-id { display: block; font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 7px 0; }
 .headline-verdict { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 10px; align-self: start; max-width: 220px; font-size: 12px; }
 .headline-verdict > a { flex-basis: 100%; text-align: right; font-size: 11px; }
