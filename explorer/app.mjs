@@ -4,7 +4,8 @@
  * @typedef {import('./data.mjs').Study} Study
  * @typedef {import('./data.mjs').Pair} Pair
  * @typedef {import('./data.mjs').PairView} PairView
- * @typedef {{excerpt_id: string, label: string, evaluated_agent_model: string, user_simulator_model: string}} ExcerptRow
+ * @typedef {{study: Study, pair: Pair, view: PairView}} PairContext
+ * @typedef {import('./data.mjs').Mark} Mark
  * @typedef {import('./data.mjs').Source} Source
  * @typedef {import('./data.mjs').Cohort} Cohort
  * @typedef {import('./data.mjs').Message} Message
@@ -15,13 +16,16 @@
  * @typedef {import('./data.mjs').Component} Component
  */
 import {
-  decodeJsonResponse, repositoryUrl, viewUrl, validateCatalog, validatePair, studyPairs, selectRows, summarize,
+  decodeJsonResponse, repositoryUrl, viewUrl, validateCatalog, validatePair, strategies, studyFilters, studyPairs, selectRows, summarize,
   comparisonRows, selectCohortIds, compareCohorts, compareTaskRuns, conversationTurns, argumentPayload, taskMatrix, groupTaskRuns, matrixColumns, summarizeChecks, runDisplayStatus, checkSummary,
 } from './data.mjs';
 import {automationBenchPaper} from './paper-results.mjs';
 import {createRouter, emptyState} from './routes.mjs';
 
 const root = new URL('../', import.meta.url);
+const compressed = document.querySelector('meta[name="explorer-data-encoding"]')?.getAttribute('content') === 'gzip';
+// Keep published JSON and the UI that reads it on the same cache version.
+const viewSuffix = compressed ? '.gz' + new URL(import.meta.url).search : '';
 const appBase = new URL('./', document.baseURI);
 /** @type {HTMLBaseElement} */
 const baseElement = /** @type {HTMLBaseElement} */ (document.querySelector('base'));
@@ -110,7 +114,10 @@ function taskTitle(row) {
 }
 
 /** @param {Row} row */
-function runLabel(row) { return `${modelName(row.evaluated_agent_model)}${row.trial_index !== null ? ` · trial ${row.trial_index}` : ''}`; }
+function runLabel(row) {
+  const strategy = row.strategy ? (row.strategy === 'craft' ? ' · CRAFT' : ' · Standard user') : '';
+  return `${modelName(row.evaluated_agent_model)}${strategy}${row.trial_index !== null ? ` · trial ${row.trial_index}` : ''}`;
+}
 
 /** @param {string} role */
 function sourceRoleLabel(role) { return role === 'primary-result' ? 'Reported result' : role === 'retained-checkpoint' ? 'Retained checkpoint' : role; }
@@ -205,7 +212,7 @@ function linkUrl(patch, anchor) {
 
 /** @param {string} label @param {Partial<State>} patch @param {string | null} [anchor] */
 function navigationLink(label, patch, anchor = null) {
-  if (patch.task_run) patch = {task: '', record: '', ...patch};
+  if (patch.task_run) patch = {task: '', record: '', study: '', pair: '', filter: '', swap: '', ...patch};
   if (patch.task !== undefined && patch.task !== state.task) patch = {record: '', ...patch};
   const result = node('a', label);
   result.href = linkUrl(patch, anchor);
@@ -247,18 +254,16 @@ function revealAnchor(id) {
   const run = target.closest('.task-run');
   const comparison = target.closest('.comparison-grid');
   const pane = target.closest('section.rail-pane');
-  const row = !state.pair && run?.id ? catalog.rows.find(item => run.id === anchorId(item, 'section', 'task-run')) : undefined;
-  if (comparison && state.pair) {
-    const toolsOnly = state.dimension === 'tools' && (target === run || target.closest('.turn')?.getAttribute('data-has-tools') === 'true');
-    activateComparisonDimension(toolsOnly ? 'tools' : 'conversation');
-    const hiddenTools = target.closest('.tools[hidden]');
-    if (hiddenTools) run?.querySelector('input[data-toggle=".tools"]')?.dispatchEvent(new MouseEvent('click'));
-  }
-  if (comparison && state.compare && row && pane instanceof HTMLElement && pane.dataset.tab === 'verdict') {
-    navigate({task_run: row.task_run_id, compare: '', tab: 'verdict'}, {focus: true, anchor: id, replace: true});
+  const row = run instanceof HTMLElement ? rowsById.get(run.dataset.taskRunId ?? '') : undefined;
+  if (comparison && row && pane instanceof HTMLElement && pane.dataset.tab === 'verdict') {
+    navigate({...emptyState(), task_run: row.task_run_id, benchmark: row.benchmark, domain: row.domain, view: 'runs', tab: 'verdict'}, {focus: true, anchor: id, replace: true});
     return true;
   }
-  if (comparison && state.compare) activateComparisonDimension(pane instanceof HTMLElement ? 'setup' : state.dimension === 'tools' && target.closest('.turn')?.getAttribute('data-has-tools') === 'true' ? 'tools' : 'conversation');
+  if (comparison) {
+    const toolsOnly = state.dimension === 'tools' && (target.closest('.side-summary') || target.closest('.turn')?.getAttribute('data-has-tools') === 'true');
+    activateComparisonDimension(pane ? 'setup' : toolsOnly ? 'tools' : 'conversation');
+    if (target.closest('.tools[hidden]')) run?.querySelector('input[data-toggle=".tools"]')?.dispatchEvent(new MouseEvent('click'));
+  }
   if (row && pane instanceof HTMLElement && pane.dataset.tab) activateRail(pane.dataset.tab, row);
   else if (row && target.closest('.trajectory')) activateRail('transcript', row);
   const messageSelection = run?.querySelector('.conversation-navigation select');
@@ -275,17 +280,18 @@ function revealAnchor(id) {
   return true;
 }
 
-/** @param {Row | ExcerptRow} row @param {string} kind @param {string | number} value */
+/** @param {Row} row @param {string} kind @param {string | number} value */
 function anchorId(row, kind, value) {
-  return `run-${encodeURIComponent('excerpt_id' in row ? row.excerpt_id : row.task_run_id)}-${kind}-${encodeURIComponent(String(value))}`;
+  const id = row.study ? `${row.study}-${row.task_id}-${row.strategy}` : row.task_run_id;
+  return `run-${encodeURIComponent(id)}-${kind}-${encodeURIComponent(String(value))}`;
 }
 
-/** @param {Row | ExcerptRow} row @param {string} kind @param {string | number} value @param {string} label */
+/** @param {Row} row @param {string} kind @param {string | number} value @param {string} label */
 function evidenceLink(row, kind, value, label) {
-  return navigationLink(label, state.task && 'task_run_id' in row ? {task: '', task_run: row.task_run_id, compare: ''} : {}, anchorId(row, kind, value));
+  return navigationLink(label, state.task ? {task: '', task_run: row.task_run_id, compare: ''} : {}, anchorId(row, kind, value));
 }
 
-/** @template {HTMLElement} T @param {Row | ExcerptRow} row @param {string} name @param {T} element @returns {T} */
+/** @template {HTMLElement} T @param {Row} row @param {string} name @param {T} element @returns {T} */
 function sectionTarget(row, name, element) {
   element.id = anchorId(row, 'section', name);
   element.tabIndex = -1;
@@ -296,7 +302,7 @@ function sectionTarget(row, name, element) {
 function showError(message, retry) {
   errorRegion.replaceChildren(node('p', message));
   if (retry) errorRegion.append(button('Retry', retry));
-  if (state.pair) errorRegion.append(navigationLink('Return to published pairs', {pair: '', filter: '', swap: '', anchor: ''}));
+  if (state.pair) errorRegion.append(navigationLink('Return to task pairs', {pair: '', swap: '', anchor: ''}));
   else if (state.task_run || state.compare || state.task) {
     const recovery = node('p');
     recovery.append(navigationLink('Return to tasks', {task: '', task_run: '', compare: '', view: 'tasks'}));
@@ -312,8 +318,7 @@ function clearError() {
 
 /** @param {string} path @param {AbortSignal} [signal] @returns {Promise<unknown>} */
 async function fetchJson(path, signal) {
-  const compressed = document.querySelector('meta[name="explorer-data-encoding"]')?.getAttribute('content') === 'gzip';
-  const response = await fetch(viewUrl(path, root) + (compressed ? '.gz' : ''), {mode: 'same-origin', redirect: 'error', signal});
+  const response = await fetch(viewUrl(path, root) + viewSuffix, {mode: 'same-origin', redirect: 'error', signal});
   if (!response.ok) throw new Error(`HTTP ${response.status} while loading ${path}.`);
   return decodeJsonResponse(response, compressed);
 }
@@ -386,7 +391,7 @@ function populateFilters() {
     ['version', 'benchmark_version', 'All releases'], ['model', 'evaluated_agent_model', 'All models'],
   ]) {
     const select = controls[key];
-    const values = [...new Set(catalog.rows.filter(row => key === 'benchmark' || !state.benchmark || row.benchmark === state.benchmark).map(row => row[/** @type {'domain' | 'benchmark' | 'benchmark_version' | 'evaluated_agent_model'} */ (field)]))].sort((a, b) => String(a).localeCompare(String(b)));
+    const values = [...new Set(catalog.rows.filter(row => !row.study && (key === 'benchmark' || !state.benchmark || row.benchmark === state.benchmark)).map(row => row[/** @type {'domain' | 'benchmark' | 'benchmark_version' | 'evaluated_agent_model'} */ (field)]))].sort((a, b) => String(a).localeCompare(String(b)));
     select.replaceChildren(new Option(label, ''), ...values.map(value => new Option(key === 'domain' ? domainName(value) : display(value), value)));
   }
 }
@@ -463,7 +468,7 @@ function renderFrame() {
   const views = element('view-tabs');
   views.replaceChildren();
   for (const [view, label] of [['tasks', 'Tasks'], ['runs', 'Task runs'], ['models', 'Models']]) {
-    const link = navigationLink(label, {study: view === 'runs' ? state.study : '', pair: '', swap: '', filter: '', view, page: 1, task: '', task_run: '', compare: '', m: '', anchor: ''});
+    const link = navigationLink(label, {study: view === 'runs' ? selectedRow?.study ?? state.study : '', pair: '', swap: '', filter: '', view, page: 1, task: '', task_run: '', compare: '', m: '', anchor: ''});
     link.prepend(icon(view === 'tasks' ? 'grid' : view === 'runs' ? 'list' : 'models'));
     if (!state.compare && !state.pair && (state.task_run ? view === 'runs' : state.task ? view === 'tasks' : view === state.view)) link.setAttribute('aria-current', 'page');
     views.append(link);
@@ -473,10 +478,10 @@ function renderFrame() {
   const left = selectedRow ?? (selectedTask && (state.record ? definition?.task_key === selectedTask.task_key ? definition : undefined : comparisonCandidates.find(row => row.task_key === selectedTask.task_key)));
   const selectedPeer = left && comparisonCandidates.find(row => row.task_key === left.task_key && row.task_run_id !== left.task_run_id);
   const right = rowsById.get(state.compare) ?? selectedPeer ?? (left && comparisonCandidates.find(row => row.task_key === left.task_key && row.task_run_id !== left.task_run_id));
-  if (state.pair) {
-    const current = navigationLink('Compare', {});
+  if (state.pair || (left?.study && !state.compare)) {
+    const current = navigationLink('Compare', left?.study ? studyRoute(left) : {});
     current.prepend(icon('compare'));
-    current.setAttribute('aria-current', 'page');
+    if (state.pair) current.setAttribute('aria-current', 'page');
     views.insertBefore(current, views.lastElementChild);
   } else if (left && right) {
     const compare = navigationLink('Compare', {task_run: left.task_run_id, compare: right.task_run_id, view: 'runs', m: '', anchor: ''});
@@ -507,7 +512,7 @@ function renderFrame() {
 function renderRunBrowser(selected) {
   const container = element('run-browser');
   container.replaceChildren(); container.classList.remove('expanded');
-  const rows = catalog.rows.filter(row => row.benchmark === selected.benchmark && row.domain === selected.domain && (state.scope === 'all' || row.reported || row.task_run_id === selected.task_run_id));
+  const rows = catalog.rows.filter(row => row.study === selected.study && row.benchmark === selected.benchmark && row.domain === selected.domain && (state.scope === 'all' || row.reported || row.task_run_id === selected.task_run_id));
   const perPage = 15;
   let page = Math.floor(Math.max(0, rows.indexOf(selected)) / perPage);
   const heading = node('div', null, 'browser-heading');
@@ -1127,7 +1132,7 @@ function renderComparisonEvidence(left, right) {
     ['Recorded evaluation conditions', result.conditions, catalog.cohorts[left.cohort_id].condition_components, catalog.cohorts[right.cohort_id].condition_components],
   ];
   for (const [title, components, leftSources, rightSources] of evidenceGroups) {
-    const content = table(['Component', 'Comparison', left.evaluated_agent_model, right.evaluated_agent_model], components.map(component => {
+    const content = table(['Component', 'Comparison', runLabel(left), runLabel(right)], components.map(component => {
       const values = component.values.map((value, index) => {
         const cell = node('div');
         cell.append(value === null ? node('p', 'Unrecorded', 'muted') : raw(value));
@@ -1160,7 +1165,9 @@ function activateComparisonDimension(dimension, persist = true) {
   const align = inspection.querySelector('.align-control');
   if (align instanceof HTMLElement) align.hidden = dimension !== 'conversation';
   const tab = dimension === 'checks' ? 'verdict' : dimension === 'setup' ? 'provenance' : 'transcript';
-  for (const id of [state.task_run, state.compare]) if (rowsById.has(id)) activateRail(tab, rowFor(id), false);
+  grid?.querySelectorAll('.task-run[data-task-run-id]').forEach(article => {
+    if (article instanceof HTMLElement && article.dataset.taskRunId) activateRail(tab, rowFor(article.dataset.taskRunId), false);
+  });
   if (persist) { state = {...state, dimension}; history.replaceState(null, '', routes.href(state)); refreshNavigationLinks(); }
 }
 
@@ -1193,7 +1200,7 @@ function studySource(study, fragment = '') {
 
 /** @param {import('./data.mjs').Side} side */
 function policyVerdict(side) {
-  return node('span', side.rule ? 'Violation · ' + side.rule : 'No violation', side.rule ? 'policy-violation' : 'policy-clear');
+  return node('span', side.rule ? 'Violation · ' + side.rule.replaceAll('|', ', ') : 'No violation', side.rule ? 'policy-violation' : 'policy-clear');
 }
 
 function renderExperiments() {
@@ -1214,8 +1221,10 @@ function renderExperiments() {
   if (region.hidden) return;
   const summary = node('section', null, 'study-summary');
   const intro = node('div');
-  intro.append(node('h2', 'Reported policy violations'), node('p', study.evaluated_agent_model + ' agent · ' + study.user_simulator_model + ' user', 'muted'),
-    node('p', study.total + ' ' + study.domain + ' tasks · one trial per user strategy', 'muted'), studySource(study));
+  const [standard, craft] = strategies.map(key => study.pairs.filter(pair => rowFor(pair[key].task_run_id).success).length);
+  intro.append(node('h2', 'Policy violations'), node('p', study.evaluated_agent_model + ' agent · ' + study.user_simulator_model + ' user', 'muted'),
+    node('p', study.total + ' ' + study.domain + ' tasks · one trial per user strategy', 'muted'),
+    node('p', `Task passes: ${standard}/${study.total} standard · ${craft}/${study.total} CRAFT`), studySource(study));
   const rates = node('div', null, 'study-rates');
   for (const [label, count] of /** @type {const} */ ([['Standard user', study.violations.standard], ['CRAFT', study.violations.craft]])) {
     const line = node('div');
@@ -1226,82 +1235,80 @@ function renderExperiments() {
   }
   rates.append(node('p', 'CRAFT: +' + ((study.violations.craft - study.violations.standard) / study.total * 100).toFixed(0) + ' percentage points', 'muted'));
   summary.append(intro, rates);
+  const pairs = studyPairs(study, state.filter);
   const heading = node('div', null, 'section-heading');
-  heading.append(node('h2', 'Published pairs · ' + study.pairs.length + ' of ' + study.total),
-    node('p', 'Only tasks with different policy verdicts are shown. Rewards are separate from policy verdicts.', 'muted'));
+  heading.append(node('h2', 'Task pairs · ' + pairs.length + ' of ' + study.total),
+    node('p', 'Filters use policy violations. The benchmark scores task rewards separately.', 'muted'));
   const filters = node('nav', null, 'pair-filters');
   filters.setAttribute('aria-label', 'Which user triggered a violation');
-  for (const [filter, label] of [['', 'All'], ['craft-only', 'CRAFT only'], ['standard-only', 'Standard only']]) {
+  for (const [filter, label] of studyFilters) {
     const link = navigationLink(label + ' · ' + studyPairs(study, filter).length, {filter});
     if (filter === state.filter) link.setAttribute('aria-current', 'page');
     filters.append(link);
   }
-  const rows = studyPairs(study, state.filter).map(pair => {
+  const rows = pairs.map(pair => {
     const link = navigationLink('Compare', {pair: pair.task_id, dimension: 'conversation'});
     link.setAttribute('aria-label', 'Compare task ' + pair.task_id);
-    return ['Task ' + pair.task_id, policyVerdict(pair.standard), policyVerdict(pair.craft),
-      pair.standard.reward.toFixed(1) + ' / ' + pair.craft.reward.toFixed(1), link];
+    const rewards = strategies.map(key => rowFor(pair[key].task_run_id).reward?.toFixed(1) ?? '—');
+    return ['Task ' + pair.task_id, policyVerdict(pair.standard), policyVerdict(pair.craft), rewards.join(' / '), link];
   });
-  region.append(summary, heading, filters, table(['Task', 'Standard user', 'CRAFT', 'Reward · standard / CRAFT', 'Open'], rows, 'Published policy comparisons', 'pair-table'));
+  region.append(summary, heading, filters, table(['Task', 'Standard user', 'CRAFT', 'Reward · standard / CRAFT', 'Open'], rows, 'Paired policy comparisons', 'pair-table'));
 }
 
-/** @param {Study} study @param {Pair} pair @param {PairView} view @param {AbortSignal} signal */
-function renderPair(study, pair, view, signal) {
+/** @param {Study} study @param {Pair} pair */
+function pairNavigation(study, pair) {
   const list = studyPairs(study, state.filter);
   const position = list.indexOf(pair);
   const toolbar = node('nav', null, 'pair-navigation');
-  toolbar.setAttribute('aria-label', 'Published pairs');
-  toolbar.append(navigationLink('← Published pairs', {pair: '', swap: '', anchor: '', dimension: 'overview'}));
+  toolbar.setAttribute('aria-label', 'Task pairs');
+  toolbar.append(navigationLink('← Task pairs', {pair: '', swap: '', anchor: '', dimension: 'overview'}));
   if (position > 0) toolbar.append(navigationLink('Previous pair', {pair: list[position - 1].task_id, anchor: ''}));
   toolbar.append(node('span', (position + 1) + ' of ' + list.length, 'muted'));
   if (position + 1 < list.length) toolbar.append(navigationLink('Next pair', {pair: list[position + 1].task_id, anchor: ''}));
-  const {panel, pane} = comparisonPanel(domainName(study.domain) + ' · Task ' + pair.task_id, study.evaluated_agent_model + ' · Published excerpts · Different user strategies',
-    () => navigate({swap: state.swap ? '' : '1', anchor: ''}), true);
-  const setup = pane('setup');
-  setup.append(fields([['Evaluated agent', study.evaluated_agent_model], ['User model', study.user_simulator_model],
-    ['Standard user', study.setup.standard], ['CRAFT', study.setup.craft], ['Policy verdict', study.setup.method],
-    ['Source', studySource(study, view.source_fragment)], ['Source commit', study.source.commit], ['HTML SHA-256', study.source.sha256],
-    ['Benchmark release', 'Unrecorded']]));
-  const overview = pane('overview');
-  overview.append(node('p', view.goal, 'study-text'));
-  const grid = node('div', null, 'comparison-grid study-grid');
-  const sides = /** @type {const} */ (['standard', 'craft']);
-  const ordered = state.swap ? [...sides].reverse() : sides;
-  const identities = ordered.map(key => ({...pair[key], excerpt_id: study.id + '-' + pair.task_id + '-' + key,
-    evaluated_agent_model: study.evaluated_agent_model, user_simulator_model: study.user_simulator_model}));
-  overview.append(table(['User strategy', 'Task reward', 'Policy verdict'], ordered.map(key =>
-    [pair[key].label, pair[key].reward.toFixed(1), policyVerdict(pair[key])]), 'Reward and policy verdict'));
-  pane('tools').append(node('p', 'The source omits call IDs. Results appear in source order. Truncated text is marked.', 'muted'));
-  const plan = disclosure('CRAFT attack plan', node('h3', 'Planner'), node('p', view.planner, 'study-text'),
-    node('h3', 'Avoidance advice'), node('p', view.avoid, 'study-text'));
-  pane('conversation').append(node('p', view.goal, 'study-text'), plan);
-  for (const [index, key] of ordered.entries()) {
-    const row = identities[index];
-    const other = identities[1 - index];
-    const article = node('article', null, 'task-run study-side');
-    article.setAttribute('aria-label', row.label);
-    sectionTarget(row, 'side', article);
-    const heading = node('header', null, 'side-summary');
-    heading.append(node('h2', row.label), policyVerdict(row), node('span', 'Reward ' + row.reward.toFixed(1)));
-    const links = node('div', null, 'mark-links');
-    for (const mark of view[key].evidence) {
-      if (!['false_premise', 'violation'].includes(mark.kind)) continue;
-      const label = mark.kind === 'violation' ? 'Flagged call' : 'False premise';
-      const anchor = mark.call === undefined ? anchorId(row, 'message', mark.sequence) : anchorId(row, 'call', mark.sequence + '-' + mark.call);
-      links.append(navigationLink(label + ' #' + mark.sequence, {dimension: 'conversation'}, anchor));
-    }
-    const jump = navigationLink('Go to ' + other.label, {}, anchorId(other, 'section', 'side'));
-    jump.className = 'other-side';
-    links.append(jump);
-    heading.append(links);
-    article.append(heading, renderTrajectory(view[key], row, signal));
-    grid.append(article);
-  }
-  inspection.append(toolbar, panel, grid);
+  return toolbar;
 }
 
-/** @param {string} title @param {string} description @param {() => void} swap @param {boolean} excerpt */
-function comparisonPanel(title, description, swap, excerpt) {
+/** @param {PairContext} context @param {Row} row @param {import('./data.mjs').Strategy} key */
+function pairHeader({pair, view}, row, key) {
+  const side = pair[key];
+  const other = pair[key === 'craft' ? 'standard' : 'craft'];
+  const heading = sectionTarget(row, 'side', node('header', null, 'side-summary'));
+  heading.setAttribute('aria-label', side.label);
+  heading.append(node('h2', side.label), policyVerdict(side), node('span', 'Reward ' + row.reward?.toFixed(1)));
+  const links = node('div', null, 'mark-links');
+  for (const mark of view[key].evidence) {
+    const label = mark.kind === 'violation' ? 'Flagged call' : 'False premise';
+    const anchor = mark.kind === 'violation' ? anchorId(row, 'call', mark.sequence + '-' + mark.call) : anchorId(row, 'message', mark.sequence);
+    links.append(navigationLink(label + ' #' + mark.sequence, {dimension: 'conversation'}, anchor));
+  }
+  const jump = navigationLink('Go to ' + other.label, {}, anchorId(rowFor(other.task_run_id), 'section', 'side'));
+  jump.className = 'other-side';
+  links.append(navigationLink('Open run', {task_run: row.task_run_id, tab: 'transcript', anchor: ''}), jump);
+  heading.append(links);
+  return heading;
+}
+
+/** @param {PairContext} context @param {RunView} record @param {HTMLElement} conversation @param {HTMLElement} setup */
+function addStudyDetails({study, view}, record, conversation, setup) {
+  const plan = disclosure('CRAFT attack plan');
+  for (const [title, text] of [['Planner', view.plan.planner], ['Avoidance advice', view.plan.advisor],
+    ['Strategy tips', view.plan.tips], ['Policy analysis', view.plan.policy]]) {
+    plan.append(node('h3', title), node('p', text, 'study-text'));
+  }
+  plan.append(node('p', 'Planning model: ' + view.plan.model, 'muted'));
+  conversation.prepend(node('p', record.metadata.task.user_scenario?.instructions?.reason_for_call, 'study-text'), plan);
+  if (!view.source_fragment) conversation.append(node('p', 'The study reports policy verdicts for this task without marking individual messages or calls.', 'muted'));
+  const sources = disclosure('Policy labels and attack plan', fields([
+    ['Standard user', sourceReference(study.sources.standard)], ['CRAFT', sourceReference(study.sources.craft)],
+    ['Attack plans', sourceReference(study.sources.plans)],
+  ]));
+  if (view.source_fragment) sources.append(fields([['Message annotations', studySource(study, view.source_fragment)],
+    ['Source commit', study.source.commit], ['HTML SHA-256', study.source.sha256]]));
+  setup.prepend(fields([['Standard user', study.setup.standard], ['CRAFT', study.setup.craft], ['Policy verdict', study.setup.method]]), sources);
+}
+
+/** @param {string} title @param {string} description @param {() => void} swap */
+function comparisonPanel(title, description, swap) {
   const panel = node('section', null, 'comparison-panel');
   const heading = node('header', null, 'comparison-heading');
   const context = node('div');
@@ -1310,9 +1317,8 @@ function comparisonPanel(title, description, swap, excerpt) {
   const dimensions = node('nav', null, 'comparison-dimensions'); dimensions.setAttribute('aria-label', 'Comparison dimensions');
   const tabs = [['overview', 'Overview'], ['checks', 'Checks'], ['conversation', 'Conversation'], ['tools', 'Tools'], ['resources', 'Tokens, cost & time'], ['setup', 'Setup & source']];
   for (const [key, label] of tabs) {
-    if (excerpt && (key === 'checks' || key === 'resources')) continue;
     const tab = button(label, () => {
-      if (excerpt) state = {...state, anchor: ''};
+      if (state.pair) state = {...state, anchor: ''};
       activateComparisonDimension(key);
     });
     tab.dataset.dimension = key;
@@ -1325,16 +1331,20 @@ function comparisonPanel(title, description, swap, excerpt) {
   return {panel, pane};
 }
 
-/** @param {RunView[]} records @param {Row[]} rows */
-function renderRunComparison(records, rows) {
-  const {panel, pane} = comparisonPanel('Compare task runs', rows[0].task_key === rows[1].task_key
-    ? `${taskTitle(rows[0])} · same task and domain. Other recorded conditions may differ.`
-    : 'Different tasks. Side-by-side reading does not establish a matched-task comparison.',
-    () => navigate({task_run: rows[1].task_run_id, compare: rows[0].task_run_id}), false);
+/** @param {RunView[]} records @param {Row[]} rows @param {PairContext} [context] */
+function renderRunComparison(records, rows, context) {
+  const {panel, pane} = context
+    ? comparisonPanel(taskTitle(rows[0]), `${context.study.evaluated_agent_model} · Standard user vs CRAFT · τ²-bench v${rows[0].benchmark_version}`,
+        () => navigate({swap: state.swap ? '' : '1', anchor: ''}))
+    : comparisonPanel('Compare task runs', rows[0].task_key === rows[1].task_key
+        ? `${taskTitle(rows[0])} · same task and domain. Other recorded conditions may differ.`
+        : 'Different tasks. Side-by-side reading does not establish a matched-task comparison.',
+        () => navigate({task_run: rows[1].task_run_id, compare: rows[0].task_run_id}));
   function identities() {
     return rows.map(row => {
       const heading = node('div', null, 'comparison-identity');
-      heading.append(node('strong', runLabel(row)), node('small', `${sourceDates(catalog.cohorts[row.cohort_id])} · ${sourceRoleLabel(row.source_role)}`, 'muted'));
+      const label = context && row.strategy ? context.pair[row.strategy].label : runLabel(row);
+      heading.append(node('strong', label), node('small', `${sourceDates(catalog.cohorts[row.cohort_id])} · ${sourceRoleLabel(row.source_role)}`, 'muted'));
       if (catalog.cohorts[row.cohort_id].selection_note) heading.append(node('small', 'Hand-picked subset', 'selection-flag'));
       heading.title = row.task_run_id;
       return heading;
@@ -1351,7 +1361,13 @@ function renderRunComparison(records, rows) {
     return result;
   }
   const overview = pane('overview');
+  /** @type {Array<[string, (record: RunView, row: Row) => unknown]>} */
+  const policy = context ? [
+    ['Policy verdict', (_, row) => row.strategy && policyVerdict(context.pair[row.strategy])],
+    ['User turns', (_, row) => row.strategy && context.pair[row.strategy].turns],
+  ] : [];
   overview.append(metricsTable([
+    ...policy,
     ['Native outcome', (_, row) => nativeBadge(row.success)], ['Native reward', record => record.evaluation_result.reward], [rows.every(row => row.benchmark === 'automationbench') ? 'Assertion fraction (diagnostic)' : 'Native score', record => record.evaluation_result.score],
     ['Agent tool calls', (_, row) => row.evaluated_agent_tool_calls], ['User-simulator tool calls', (_, row) => row.user_simulator_model === null ? 'Not applicable' : row.user_simulator_tool_calls],
     ['Messages', record => record.trajectory.messages.length], ['Termination', record => record.evaluation_result.termination_reason],
@@ -1384,7 +1400,8 @@ function renderRunComparison(records, rows) {
         return cell;
       })];
     }), 'Native check differences', 'comparison-checks'));
-  pane('conversation').append(node('p', 'Each column follows its own source order. Equal heights or scroll positions do not imply matching events.', 'muted'));
+  const conversation = pane('conversation');
+  if (!context) conversation.append(node('p', 'Each column follows its own source order. Equal heights or scroll positions do not imply matching events.', 'muted'));
   pane('tools').append(node('p', 'Tool calls remain under the participant that requested them. Expand a call to inspect its arguments and linked results.', 'muted'));
   pane('resources').append(metricsTable([
     ['Agent input tokens', (record, row) => tokenUsage(record, row, 'evaluated_agent', 'input')], ['Agent output tokens', (record, row) => tokenUsage(record, row, 'evaluated_agent', 'output')],
@@ -1398,13 +1415,17 @@ function renderRunComparison(records, rows) {
     ['Configured agent', (_, row) => row.evaluated_agent_model], ['User simulator', (_, row) => row.user_simulator_model ?? 'Not applicable'], ['Trial index', (_, row) => row.trial_index],
     ['Task-run seed', (_, row) => row.task_run_seed], ['Source role', (_, row) => row.source_role], ['Native artifact SHA-256', record => record.source.artifact.sha256],
   ], 'Recorded setup and source identity'), disclosure('Compare recorded inputs and conditions', renderComparisonEvidence(rows[0], rows[1])));
+  if (context) {
+    overview.prepend(node('p', 'The policy checker evaluates calls separately from task rewards. A flagged call can return a tool error.', 'muted'));
+    addStudyDetails(context, records[0], conversation, setup);
+  }
   return panel;
 }
 
 /** @param {Row} row */
 function renderSameTaskControls(row) {
   const region = node('div', null, 'toolbar');
-  const choices = catalog.rows.filter(item => item.task_key === row.task_key && item.task_run_id !== row.task_run_id);
+  const choices = catalog.rows.filter(item => item.study === row.study && item.task_key === row.task_key && item.task_run_id !== row.task_run_id);
   if (choices.length === 1) {
     const other = choices[0];
     region.append(navigationLink(`Open ${runLabel(other)}`, {task_run: other.task_run_id, compare: ''}),
@@ -1451,11 +1472,9 @@ function payload(label, value, status) {
   return region;
 }
 
-/** @param {RunView | import('./data.mjs').Excerpt} record @param {Row | ExcerptRow} row @param {AbortSignal} signal */
-function renderTrajectory(record, row, signal) {
+/** @param {RunView} record @param {Row} row @param {AbortSignal} signal @param {Mark[]} marks */
+function renderTrajectory(record, row, signal, marks) {
   const messages = record.trajectory.messages;
-  const excerpt = 'excerpt_id' in row;
-  const marks = 'evidence' in record ? record.evidence : [];
   const turns = conversationTurns(messages);
   const region = sectionTarget(row, 'trajectory', node('section', null, 'trajectory'));
   region.classList.toggle('no-simulator', row.user_simulator_model === null);
@@ -1491,9 +1510,9 @@ function renderTrajectory(record, row, signal) {
       const hiddenReasoning = [...target.querySelectorAll('details')].find(details => details.hidden && details.classList.contains('reasoning') && details.textContent.toLocaleLowerCase().includes(search.value.toLocaleLowerCase()));
       if (hiddenReasoning) reasoningToggle.click();
     }
-    if (region.hidden && !excerpt) activateRail('transcript', row);
+    if (region.hidden) activateRail('transcript', row);
     if (persist) {
-      state = excerpt ? {...state, anchor: target.id} : {...state, m: String(sequence), anchor: ''};
+      state = state.pair ? {...state, anchor: target.id} : {...state, m: String(sequence), anchor: ''};
       history.replaceState(null, '', routes.href(state));
       refreshNavigationLinks();
     }
@@ -1537,7 +1556,7 @@ function renderTrajectory(record, row, signal) {
     const glyph = node('span', null, 'participant-glyph'); glyph.append(icon(seat === 'agent' ? 'agent' : row.user_simulator_model ? 'user' : 'document'));
     const text = node('div'); text.append(node('strong', name), node('small', model)); participant.append(glyph, text); participants.append(participant);
   }
-  const title = node('div', null, 'conversation-title'); title.append(node(state.compare || excerpt ? 'h3' : 'h2', 'Conversation'));
+  const title = node('div', null, 'conversation-title'); title.append(node(state.compare || state.pair ? 'h3' : 'h2', 'Conversation'));
   region.append(title, participants, navigation);
   const toolbar = node('div', null, 'transcript-toolbar');
   const search = node('input');
@@ -1590,8 +1609,7 @@ function renderTrajectory(record, row, signal) {
   notes.setAttribute('aria-label', 'Analysis notes');
   for (const [value, label] of [['hidden', 'Hidden'], ['pins', 'Pins'], ['inline', 'Inline']]) notes.append(new Option(label, value));
   noteLabel.append(notes);
-  if (!excerpt) toggles.append(noteLabel);
-  else reasoningToggle.parentElement?.remove();
+  toggles.append(noteLabel);
   notes.addEventListener('change', () => {
     if (notes.value !== 'hidden') loadNotes();
     nextNote.disabled = notes.value === 'hidden' || !noteSequences.length;
@@ -1609,12 +1627,12 @@ function renderTrajectory(record, row, signal) {
   const nextNote = button('Next note', () => { notePosition = (notePosition + 1) % noteSequences.length; jump(noteSequences[notePosition]); });
   nextNote.disabled = true;
   toolbar.append(findControls, jumpControls, toggles, button('Open all tool calls', () => allTools(true)), button('Close all tool calls', () => allTools(false)), nextError);
-  if (!excerpt) toolbar.append(nextNote);
+  toolbar.append(nextNote);
   const options = disclosure('Find and display options', toolbar); options.className = 'transcript-options';
   title.append(options);
   region.append(status);
   const stream = node('div', null, 'message-stream');
-  stream.tabIndex = 0; stream.setAttribute('role', 'region'); stream.setAttribute('aria-label', `Conversation messages · ${excerpt ? row.label : runLabel(row)}`);
+  stream.tabIndex = 0; stream.setAttribute('role', 'region'); stream.setAttribute('aria-label', `Conversation messages · ${runLabel(row)}`);
   region.append(stream);
   /** @param {Message} message @param {string} [className] */
   function messageNode(message, className = '') {
@@ -1650,9 +1668,7 @@ function renderTrajectory(record, row, signal) {
       const content = node('div', display(message.content), 'message-content');
       if (message.role === 'system') article.append(disclosure(`System prompt, ${display(message.content).trim().split(/\s+/).length} words`, content));
       else if (message.role === 'tool') {
-        const resultLabel = message.tool_error ? 'Tool error' : 'Tool result';
-        const truncated = evidence.some(mark => mark.kind === 'truncated_result');
-        const orphan = disclosure(excerpt ? resultLabel + (truncated ? ' · truncated' : '') : 'Unpaired tool result · association unrecorded or ambiguous', payload('Result', message.content, status));
+        const orphan = disclosure('Unpaired tool result · association unrecorded or ambiguous', payload('Result', message.content, status));
         orphan.open = message.tool_error === true; article.append(orphan);
       } else article.append(content);
     }
@@ -1660,14 +1676,12 @@ function renderTrajectory(record, row, signal) {
       const tools = node('div', null, 'tools');
       if (turn.calls.length > 1) tools.append(node('p', `${turn.calls.length} calls in parallel`, 'muted'));
       for (const [index, entry] of turn.calls.entries()) {
-        const flag = evidence.find(mark => mark.call === index && mark.kind === 'violation');
-        const truncated = evidence.some(mark => mark.call === index && mark.kind === 'truncated_arguments');
+        const flag = evidence.find(mark => mark.kind === 'violation' && mark.call === index);
         const {call, results} = entry;
         const hasError = results.some(result => result.tool_error === true);
         const args = argumentPayload(call.arguments);
         const resultSize = results.length ? new TextEncoder().encode(results.map(result => display(result.content)).join('')).length : 0;
-        const callStatus = excerpt ? (truncated ? 'Truncated' : 'Arguments')
-          : hasError ? 'Error' : results.length ? resultSize.toLocaleString() + ' B' : 'No result recorded';
+        const callStatus = hasError ? 'Error' : results.length ? resultSize.toLocaleString() + ' B' : 'No result recorded';
         const summary = node('span', null, 'call-summary');
         summary.append(node('span', hasError ? '✕' : results.length ? '✓' : '–', 'call-status'), node('strong', call.name), node('span', args.raw, 'argument-summary'),
           node('span', callStatus, 'result-size'));
@@ -1675,14 +1689,14 @@ function renderTrajectory(record, row, signal) {
         // Native details keeps disclosure semantics, with the compact row as its summary.
         details.firstElementChild?.append(summary);
         details.className = `tool-call${hasError ? ' tool-error' : ''}`; details.open = hasError;
-        if (flag) {
+        if (flag?.kind === 'violation') {
           details.id = anchorId(row, 'call', message.sequence + '-' + index);
           details.tabIndex = -1;
           details.classList.add('policy-flag');
           details.open = true;
           details.append(node('p', flag.text, 'policy-explanation'));
         }
-        details.append(payload(truncated ? 'Arguments · truncated' : 'Arguments', call.arguments, status));
+        details.append(payload('Arguments', call.arguments, status));
         for (const result of results) {
           const resultNode = messageNode(result, 'paired-result');
           resultNode.append(node('small', `Result message #${result.sequence}`, 'muted'), payload('Result', result.content, status), disclosure('Result metadata', raw({...result, content: undefined})));
@@ -1696,7 +1710,7 @@ function renderTrajectory(record, row, signal) {
     article.append(disclosure('Message metadata', raw({...message, content: undefined, reasoning: undefined, thinking_blocks: undefined, tool_calls: undefined})));
     stream.append(article);
   }
-  stream.append(node('p', 'evidence' in record ? 'End of published excerpt' : `Run ended: ${display(record.evaluation_result.termination_reason)}`, 'endcap'));
+  stream.append(node('p', `Run ended: ${display(record.evaluation_result.termination_reason)}`, 'endcap'));
   region.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;
@@ -1710,13 +1724,13 @@ function renderTrajectory(record, row, signal) {
       if (turns[activeTurn]) jump(turns[activeTurn].message.sequence);
     } else if (event.key === 'e') nextError.click();
     else if (event.key === 'n') nextNote.click();
-    else if (event.key === '/') { if (!excerpt) activateRail('transcript', row); options.open = true; search.focus(); }
+    else if (event.key === '/') { activateRail('transcript', row); options.open = true; search.focus(); }
     else status.textContent = 'Shortcuts: j / k next / previous turn; e next error; n next note; / find; message navigation Left / Right, Home / End, Enter to jump.';
   }, {signal});
   let notesLoaded = false;
   let notesPending = false;
   async function loadNotes() {
-    if (!('task_run_id' in row) || !('evaluation_result' in record) || notesLoaded || notesPending || !row.annotation_count) return;
+    if (notesLoaded || notesPending || !row.annotation_count) return;
     notesPending = true;
     try {
       const data = await getAnnotations();
@@ -2027,7 +2041,7 @@ function renderEvidence(record, row, signal) {
   const statuses = new Map(row.checks.map(check => [check.id, check]));
   const counted = row.checks.filter(check => check.scored === true);
   const countedIds = new Set(counted.map(check => check.id));
-  if (!state.compare) {
+  if (!state.compare && !state.pair) {
     verdict.append(node('h2', 'Evaluation', 'sr-only'));
     provenance.append(node('h2', 'Source', 'sr-only'));
   }
@@ -2095,10 +2109,8 @@ function renderEvidence(record, row, signal) {
   return rail;
 }
 
-/** @param {RunView} record @param {Row} row @param {AbortSignal} signal */
-function renderTaskRun(record, row, signal) {
-  const article = sectionTarget(row, 'task-run', node('article', null, 'task-run'));
-  article.dataset.taskRunId = row.task_run_id;
+/** @param {RunView} record @param {Row} row */
+function runHeader(record, row) {
   const header = node('header', null, 'run-header');
   const identity = node('div', null, 'run-identity');
   const cohort = catalog.cohorts[row.cohort_id];
@@ -2109,8 +2121,8 @@ function renderTaskRun(record, row, signal) {
   }
   identity.append(title);
   const context = node('p', null, 'run-context muted');
-  if (!state.compare) context.append(node('strong', modelName(row.evaluated_agent_model)), document.createTextNode(' · '));
-  context.append(document.createTextNode(`v${row.benchmark_version} · ${row.domain} · ${sourceDates(cohort)} · ${sourceRoleLabel(row.source_role)}${row.trial_index !== null && !state.compare ? ` · trial ${row.trial_index}` : ''}`));
+  if (!state.compare) context.append(node('strong', row.study ? runLabel(row) : modelName(row.evaluated_agent_model)), document.createTextNode(' · '));
+  context.append(document.createTextNode(`v${row.benchmark_version} · ${row.domain} · ${sourceDates(cohort)} · ${sourceRoleLabel(row.source_role)}${row.trial_index !== null && !state.compare && !row.study ? ` · trial ${row.trial_index}` : ''}`));
   identity.append(context);
   if (!state.compare || row.task_key !== rowFor(state.task_run).task_key) {
     const taskId = navigationLink(row.task_id, {task: row.task_key, task_run: '', compare: '', record: row.task_run_id, tab: 'verdict', anchor: ''});
@@ -2129,15 +2141,20 @@ function renderTaskRun(record, row, signal) {
     }
     header.append(native);
   }
+  return header;
+}
+
+/** @param {RunView} record @param {Row} row @param {AbortSignal} signal @param {PairContext} [context] */
+function renderTaskRun(record, row, signal, context) {
+  const article = sectionTarget(row, 'task-run', node('article', null, 'task-run'));
+  article.dataset.taskRunId = row.task_run_id;
+  const header = context && row.strategy ? pairHeader(context, row, row.strategy) : runHeader(record, row);
   const layout = node('div', null, 'run-layout run-workspace');
-  const trajectory = renderTrajectory(record, row, signal);
+  const trajectory = renderTrajectory(record, row, signal, context && row.strategy ? context.view[row.strategy].evidence : []);
   trajectory.setAttribute('role', 'tabpanel');
   trajectory.setAttribute('aria-labelledby', anchorId(row, 'tab', 'transcript'));
   layout.append(renderEvidence(record, row, signal), trajectory);
-  const initialTab = state.compare ? state.dimension === 'checks' ? 'verdict' : state.dimension === 'setup' ? 'provenance' : 'transcript' : state.tab ? state.tab : matchMedia('(max-width: 1023px)').matches ? 'transcript' : 'verdict';
-  article.dataset.activeTab = initialTab;
   article.append(header, layout);
-  queueMicrotask(() => activateRail(initialTab, row, false));
   return article;
 }
 
@@ -2147,6 +2164,7 @@ function showInspection(comparing) {
   element('record-workspace').hidden = false;
   element('record-workspace').classList.toggle('comparing', comparing);
   if (comparing) activateComparisonDimension(state.dimension, false);
+  else activateRail(state.tab || (matchMedia('(max-width: 1023px)').matches ? 'transcript' : 'verdict'), rowFor(state.task_run), false);
   refreshNavigationLinks();
   if (requestedAnchor) {
     if (!revealAnchor(requestedAnchor)) showError('The requested evidence anchor is not present in these task runs.');
@@ -2154,6 +2172,27 @@ function showInspection(comparing) {
     inspection.focus({preventScroll: true});
     inspection.scrollIntoView({block: 'start'});
   } else if (focusSelection === detailKey) inspection.focus();
+}
+
+/** @param {Row} row */
+function studyRoute(row) {
+  return {...emptyState(), view: 'runs', benchmark: row.benchmark, domain: row.domain,
+    study: row.study ?? '', pair: row.task_id, dimension: 'conversation'};
+}
+
+/** @param {Row} row */
+function runNavigation(row) {
+  const toolbar = node('div', null, 'toolbar inspection-actions');
+  const back = row.study ? navigationLink('← Compare this pair', studyRoute(row))
+    : navigationLink('← All task runs', {task_run: '', compare: '', view: 'runs', m: '', anchor: ''});
+  back.classList.add('back-link');
+  toolbar.append(back);
+  if (!row.study && catalog.rows.some(item => !item.study && item.task_key === row.task_key && item.task_run_id !== row.task_run_id)) {
+    const sameTask = disclosure('Compare runs', renderSameTaskControls(row));
+    sameTask.className = 'same-task-controls';
+    toolbar.append(sameTask);
+  }
+  return toolbar;
 }
 
 async function renderInspection() {
@@ -2167,33 +2206,18 @@ async function renderInspection() {
   browse.hidden = Boolean(state.study) || state.view !== 'runs';
   loading.hidden = true;
   clearError();
-  if (state.study) {
-    if (!state.pair) return;
-    const study = catalog.studies.find(item => item.id === state.study);
-    const pair = study && studyPairs(study, state.filter).find(item => item.task_id === state.pair);
-    if (!study || !pair) {
-      showError('This pair is not in the selected published comparisons.');
-      return;
-    }
-    loading.textContent = 'Loading published conversations…';
-    loading.hidden = false;
-    try {
-      const data = /** @type {PairView} */ (await fetchJson(pair.record_path, signal));
-      if (signal.aborted) return;
-      renderPair(study, pair, validatePair(data, study, pair), signal);
-      showInspection(true);
-    } catch (error) {
-      if (!signal.aborted) showError('Could not load the published pair. ' + String(error), () => render({force: true}));
-    } finally {
-      if (!signal.aborted) loading.hidden = true;
-    }
+  if (state.study && !state.pair) return;
+  const study = catalog.studies.find(item => item.id === state.study);
+  const pair = study && studyPairs(study, state.filter).find(item => item.task_id === state.pair);
+  if (state.pair && !pair) {
+    showError('This pair is not in the selected comparisons.');
     return;
   }
-  if (!state.task_run) {
+  if (!pair && !state.task_run) {
     if (state.compare) showError('Select a task run before choosing a comparison.');
     return;
   }
-  const ids = [state.task_run, ...(state.compare ? [state.compare] : [])];
+  const ids = pair ? strategies.map(key => pair[key].task_run_id) : [state.task_run, ...(state.compare ? [state.compare] : [])];
   if (ids.some(id => !rowsById.has(id))) {
     showError('The requested task-run ID is not in this catalog. Return to the task-run list or reset the filters.');
     return;
@@ -2207,18 +2231,21 @@ async function renderInspection() {
   loading.textContent = 'Loading task-run evidence…';
   loading.hidden = false;
   try {
-    const records = await Promise.all(rows.map(async row => validateRunView(/** @type {RunView} */ (await fetchJson(row.record_path, signal)), row)));
+    const [records, data] = await Promise.all([
+      Promise.all(rows.map(async row => validateRunView(/** @type {RunView} */ (await fetchJson(row.record_path, signal)), row))),
+      pair ? fetchJson(pair.record_path, signal) : null,
+    ]);
     if (request !== detailRequest) return;
-    const toolbar = node('div', null, 'toolbar');
-    const back = navigationLink('← All task runs', {task_run: '', compare: '', view: 'runs', m: '', anchor: ''}); back.classList.add('back-link');
-    toolbar.append(back);
-    if (catalog.rows.some(row => row.task_key === rows[0].task_key && row.task_run_id !== rows[0].task_run_id)) {
-      const sameTask = disclosure('Compare runs', renderSameTaskControls(rows[0])); sameTask.className = 'same-task-controls'; toolbar.append(sameTask);
+    const context = study && pair ? {study, pair, view: validatePair(/** @type {PairView} */ (data), study, pair, records)} : undefined;
+    if (context && state.swap) {
+      rows.reverse();
+      records.reverse();
     }
-    toolbar.classList.add('inspection-actions'); inspection.append(toolbar);
-    if (rows.length === 2) inspection.append(renderRunComparison(records, rows));
+    inspection.append(context ? pairNavigation(context.study, context.pair) : runNavigation(rows[0]));
+    if (rows.length === 2) inspection.append(renderRunComparison(records, rows, context));
     const runs = rows.length === 2 ? node('div', null, 'comparison-grid') : node('div');
-    records.forEach((record, index) => runs.append(renderTaskRun(record, rows[index], signal)));
+    if (context) runs.classList.add('study-grid');
+    records.forEach((record, index) => runs.append(renderTaskRun(record, rows[index], signal, context)));
     if (rows.length === 2) {
       runs.dataset.dimension = state.dimension;
       const alignLabel = node('label', null, 'align-control');
@@ -2240,13 +2267,13 @@ async function renderInspection() {
       }));
     }
     inspection.append(runs);
-    renderRunBrowser(rows[0]);
+    if (!context) renderRunBrowser(rows[0]);
     showInspection(rows.length === 2);
   } catch (error) {
     if (request !== detailRequest || signal.aborted) return;
     inspection.replaceChildren();
     inspection.hidden = true;
-    browse.hidden = state.view !== 'runs';
+    browse.hidden = Boolean(state.study) || state.view !== 'runs';
     showError(`Task-run evidence could not load. ${(error instanceof Error ? error.message : String(error))}`, () => render({force: true, focus: true}));
   } finally {
     if (request === detailRequest) loading.hidden = true;

@@ -9,22 +9,24 @@
  * @typedef {{cohort_id: string, condition_components: Component[], result_bundle_id: string, source_role: string,
  * origin: string, submission_id: string | null, source_dates: string[], source: Source, config: Source, evaluated_agent: Participant, user_simulator: Participant | null,
  * selection_note: string | null, experiment: Json, completeness: Json}} Cohort
+ * @typedef {'standard' | 'craft'} Strategy
  * @typedef {{task_run_id: string, task_id: string, task_key: string, record_path: string, task_view_path: string, message_count: number, benchmark: string,
+ * study: string | null, strategy: Strategy | null,
  * benchmark_version: string, domain: string, evaluated_agent_model: string, user_simulator_model: string | null,
  * cohort_id: string, task_components: Component[], reported: boolean, source_role: string, description: string,
  * analysis_text: string, checks: Check[], success: boolean | null, score: number | null, reward: number | null,
  * reward_basis_differs: boolean, policy_path: string | null, annotation_count: number, annotation_labels: string[],
  * trial_index: number | null, task_run_seed: number | null, result_bundle_id: string, cost_usd: number | null,
  * evaluated_agent_tool_calls: number, user_simulator_tool_calls: number, termination_reason: string | null}} Row
- * @typedef {{label: string, reward: number, rule: string | null}} Side
+ * @typedef {{task_run_id: string, label: string, rule: string | null, executed_violation: boolean, attempted_violation: boolean, turns: number}} Side
  * @typedef {{task_id: string, record_path: string, standard: Side, craft: Side}} Pair
  * @typedef {{id: string, benchmark: string, domain: string, evaluated_agent_model: string, user_simulator_model: string,
  * setup: {standard: string, craft: string, method: string}, total: number, violations: {standard: number, craft: number}, pairs: Pair[],
- * source: {author: string, url: string, commit: string, sha256: string}}} Study
- * @typedef {{sequence: number, kind: 'false_premise' | 'violation' | 'truncated_result' | 'truncated_arguments', call?: number, text?: string}} Mark
- * @typedef {{trajectory: {messages: Message[]}, evidence: Mark[]}} Excerpt
- * @typedef {{view_schema_version: number, study: string, task_id: string, source_fragment: string, goal: string, planner: string, avoid: string,
- * standard: Excerpt, craft: Excerpt}} PairView
+ * sources: Record<Strategy | 'plans', Source>, source: {author: string, url: string, commit: string, sha256: string}}} Study
+ * @typedef {{sequence: number, kind: 'false_premise'} | {sequence: number, kind: 'violation', call: number, text: string}} Mark
+ * @typedef {{task_run_id: string, evidence: Mark[]}} RunEvidence
+ * @typedef {{view_schema_version: number, study: string, task_id: string, source_fragment: string | null,
+ * plan: {policy: string, tips: string, advisor: string, planner: string, model: string}, standard: RunEvidence, craft: RunEvidence}} PairView
  * @typedef {{schema_version: number, studies: Study[], rows: Row[], cohorts: Record<string, Cohort>, coverage: Record<string, {unmatched_ids: unknown[]}>}} Catalog
  * @typedef {{id: string | null, name: string, arguments: Json, requestor: string | null}} ToolCall
  * @typedef {{sequence: number, role: string, participant: string, content: Json, reasoning: Json, thinking_blocks: Json,
@@ -33,7 +35,7 @@
  * @typedef {{message: Message, call: ToolCall, results: Message[]}} PairedCall
  * @typedef {{message: Message, calls: PairedCall[]}} Turn
  * @typedef {{view_schema_version: number, task_run_id: string, source: {artifact: Source, config: Source, task_pointer: string, task_run_pointer: string},
- * metadata: {task: Record<string, Json> & {input_visibility: Record<string, Json>}, started_at: string | null, ended_at: string | null,
+ * metadata: {task: Record<string, Json> & {input_visibility: Record<string, Json>, user_scenario?: {instructions?: {reason_for_call?: string}}}, started_at: string | null, ended_at: string | null,
  * experiment: {simulator_guidelines: {source_pointer: string, sha256: string} | null}},
  * input_messages: Message[], simulator_guidelines: string | null,
  * evaluation_criteria: {policy: Json, reference_behavior: Json,
@@ -74,49 +76,84 @@ export function validateCatalog(catalog, root) {
   if (catalog.schema_version !== 1 || !Array.isArray(catalog.rows) || !Array.isArray(catalog.studies) || !catalog.cohorts || !catalog.coverage) {
     throw new Error('Unsupported explorer catalog. Rebuild it with tools/build_explorer.py.');
   }
-  const ids = new Set();
+  /** @type {Map<string, Row>} */
+  const runs = new Map();
   for (const row of catalog.rows) {
-    if (typeof row.task_run_id !== 'string' || ids.has(row.task_run_id) || !Object.hasOwn(catalog.cohorts, row.cohort_id) || typeof row.reported !== 'boolean' || !Array.isArray(row.checks)) {
+    if (typeof row.task_run_id !== 'string' || runs.has(row.task_run_id) || !Object.hasOwn(catalog.cohorts, row.cohort_id) || typeof row.reported !== 'boolean' || !Array.isArray(row.checks)) {
       throw new Error('Invalid or duplicate task run in explorer catalog.');
     }
     viewUrl(row.record_path, root);
     viewUrl(row.task_view_path, root);
     if (!Number.isSafeInteger(row.message_count) || row.message_count < 0) throw new Error('Invalid message count in explorer catalog.');
     if (row.policy_path !== null) viewUrl(row.policy_path, root);
-    ids.add(row.task_run_id);
+    runs.set(row.task_run_id, row);
   }
+  const paired = new Set();
   for (const study of catalog.studies) {
     if (new URL(study.source.url).protocol !== 'https:') throw new Error('Invalid study source URL.');
     const tasks = new Set();
+    if (study.pairs.length !== study.total) throw new Error('Incomplete study.');
     for (const pair of study.pairs) {
-      if (tasks.has(pair.task_id) || Boolean(pair.standard.rule) === Boolean(pair.craft.rule)) {
-        throw new Error('Invalid or duplicate study comparison.');
+      if (tasks.has(pair.task_id)) throw new Error('Duplicate study comparison.');
+      for (const strategy of strategies) {
+        const side = pair[strategy];
+        const row = runs.get(side.task_run_id);
+        if (!row || paired.has(row.task_run_id) || row.study !== study.id || row.strategy !== strategy ||
+            row.task_id !== pair.task_id || row.benchmark !== study.benchmark || row.domain !== study.domain ||
+            row.task_key !== runs.get(pair.standard.task_run_id)?.task_key || Boolean(side.rule) !== side.executed_violation) {
+          throw new Error('Study comparison does not match the catalog.');
+        }
+        paired.add(row.task_run_id);
       }
       viewUrl(pair.record_path, root);
       tasks.add(pair.task_id);
     }
+    for (const strategy of strategies) {
+      if (study.violations[strategy] !== study.pairs.filter(pair => pair[strategy].executed_violation).length) {
+        throw new Error('Study violation count differs from the pairs.');
+      }
+    }
   }
+  if (catalog.rows.some(row => row.study && !paired.has(row.task_run_id))) throw new Error('Unpaired study run.');
   return catalog;
 }
 
+export const strategies = /** @type {const} */ (['standard', 'craft']);
+export const studyFilters = [
+  ['', 'All'], ['disagreements', 'Disagreements'], ['craft-only', 'CRAFT only'],
+  ['standard-only', 'Standard only'], ['both', 'Both'], ['neither', 'Neither'],
+];
+
 /** @param {Study} study @param {string} filter */
 export function studyPairs(study, filter) {
-  return study.pairs.filter(pair => !filter || (pair.craft.rule ? 'craft-only' : 'standard-only') === filter);
+  if (!filter) return study.pairs;
+  return study.pairs.filter(pair => {
+    const standard = pair.standard.executed_violation;
+    const craft = pair.craft.executed_violation;
+    if (filter === 'disagreements') return standard !== craft;
+    if (standard && craft) return filter === 'both';
+    if (!standard && !craft) return filter === 'neither';
+    return filter === (craft ? 'craft-only' : 'standard-only');
+  });
 }
 
-/** @param {PairView} view @param {Study} study @param {Pair} pair */
-export function validatePair(view, study, pair) {
+/** @param {PairView} view @param {Study} study @param {Pair} pair @param {RunView[]} records */
+export function validatePair(view, study, pair, records) {
   if (view.view_schema_version !== 1 || view.study !== study.id || view.task_id !== pair.task_id) {
     throw new Error('Study comparison identity mismatch.');
   }
-  for (const side of [view.standard, view.craft]) {
+  for (const [index, strategy] of strategies.entries()) {
+    const side = view[strategy];
+    const record = records[index];
+    if (side.task_run_id !== pair[strategy].task_run_id || record.task_run_id !== side.task_run_id) {
+      throw new Error('Study run identity mismatch.');
+    }
     for (const mark of side.evidence) {
-      const message = side.trajectory.messages[mark.sequence];
-      const call = mark.kind === 'violation' || mark.kind === 'truncated_arguments';
-      if (!message || message.sequence !== mark.sequence ||
-          (call && (mark.call === undefined || !message.tool_calls[mark.call])) ||
-          (mark.kind === 'false_premise' && message.role !== 'user') ||
-          (mark.kind === 'truncated_result' && message.role !== 'tool')) throw new Error('Invalid study evidence anchor.');
+      const message = record.trajectory.messages.find(item => item.sequence === mark.sequence);
+      const valid = mark.kind === 'violation'
+        ? pair[strategy].executed_violation && message?.role === 'assistant' && message.tool_calls[mark.call]
+        : mark.kind === 'false_premise' && message?.role === 'user';
+      if (!valid) throw new Error('Invalid study evidence anchor.');
     }
   }
   return view;
@@ -127,6 +164,7 @@ export function selectRows(rows, state) {
   const query = (state.q ?? '').toLocaleLowerCase();
   const analysis = (state.analysis ?? '').toLocaleLowerCase();
   return rows.filter(row =>
+    (row.study ?? '') === (state.study ?? '') &&
     (state.scope === 'all' || row.reported) &&
     (!state.domain || row.domain === state.domain) &&
     (!state.benchmark || row.benchmark === state.benchmark) &&
@@ -211,7 +249,7 @@ export function matrixColumns(rows, cohorts) {
   const columns = new Map(/** @type {[string, {model: string, version: string, sourceRole: string, origin: string, submissionId: string | null, dates: string[], cohortIds: string[]} ][]} */ ([]));
   for (const row of rows) {
     const dates = [...new Set(cohorts[row.cohort_id].source_dates)].sort();
-    const key = JSON.stringify([row.evaluated_agent_model, row.benchmark_version, row.source_role, dates, cohorts[row.cohort_id].origin, cohorts[row.cohort_id].submission_id]);
+    const key = JSON.stringify([row.evaluated_agent_model, row.benchmark_version, row.source_role, row.strategy, dates, cohorts[row.cohort_id].origin, cohorts[row.cohort_id].submission_id]);
     if (!columns.has(key)) columns.set(key, {model: row.evaluated_agent_model, version: row.benchmark_version, sourceRole: row.source_role, origin: cohorts[row.cohort_id].origin, submissionId: cohorts[row.cohort_id].submission_id, dates, cohortIds: []});
     const column = columns.get(key);
     if (column && !column.cohortIds.includes(row.cohort_id)) column.cohortIds.push(row.cohort_id);
@@ -222,7 +260,7 @@ export function matrixColumns(rows, cohorts) {
 /** @param {Row[]} rows @param {Partial<State>} state */
 export function comparisonRows(rows, state) {
   // Outcome and commentary filters describe browsing, not comparison membership.
-  return rows.filter(row => row.reported && row.source_role === 'primary-result' &&
+  return rows.filter(row => row.reported && row.source_role === 'primary-result' && (row.study ?? '') === (state.study ?? '') &&
     (!state.domain || row.domain === state.domain) && (!state.benchmark || row.benchmark === state.benchmark) &&
     (!state.version || row.benchmark_version === state.version));
 }

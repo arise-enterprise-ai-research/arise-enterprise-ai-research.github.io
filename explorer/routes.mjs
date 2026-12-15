@@ -1,7 +1,9 @@
 /** @typedef {import('./data.mjs').State} State */
+import {studyFilters} from './data.mjs';
 
 /** @type {(keyof State)[]} */
 const stateKeys = ['domain', 'benchmark', 'version', 'model', 'outcome', 'scope', 'q', 'analysis', 'cohorts', 'task', 'task_run', 'compare', 'page', 'view', 'tab', 'm', 'sort', 'group', 'anchor', 'dimension', 'paper', 'record', 'study', 'filter', 'pair', 'swap'];
+const dimensions = ['overview', 'checks', 'conversation', 'tools', 'resources', 'setup'];
 
 /** @param {URLSearchParams} params @returns {State} */
 function fromParams(params) {
@@ -13,9 +15,9 @@ function fromParams(params) {
   if (state.tab === 'task') state.tab = 'prompts';
   state.tab = ['transcript', 'verdict', 'prompts', 'analysis', 'provenance'].includes(state.tab) ? state.tab : '';
   state.group = ['model', 'task', 'domain', 'outcome'].includes(state.group) ? state.group : '';
-  state.dimension = ['overview', 'checks', 'conversation', 'tools', 'resources', 'setup'].includes(state.dimension) ? state.dimension : 'overview';
+  state.dimension = dimensions.includes(state.dimension) ? state.dimension : 'overview';
   state.paper = state.paper === 'expanded' ? 'expanded' : '';
-  if (!['craft-only', 'standard-only'].includes(state.filter)) state.filter = '';
+  if (!studyFilters.some(([id]) => id === state.filter)) state.filter = '';
   if (state.swap !== '1') state.swap = '';
   return state;
 }
@@ -80,8 +82,7 @@ export function createRouter({rows, studies}, root) {
         ((parts[0] === 'compare' && parsed.pair) ||
          (parsed.view === 'runs' && parsed.benchmark === study.benchmark && parsed.domain === study.domain))) {
       const pair = parts[0] === 'compare' ? parsed.pair : '';
-      const dimension = pair && !['overview', 'conversation', 'tools', 'setup'].includes(params.get('dimension') ?? '')
-        ? 'conversation' : parsed.dimension;
+      const dimension = dimensions.includes(params.get('dimension') ?? '') ? parsed.dimension : 'conversation';
       return {...emptyState(), benchmark: study.benchmark, domain: study.domain, view: 'runs', study: study.id,
         filter: parsed.filter, ...(pair ? {pair, dimension, swap: parsed.swap, anchor: parsed.anchor} : {})};
     }
