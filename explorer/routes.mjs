@@ -1,8 +1,7 @@
 /** @typedef {import('./data.mjs').State} State */
-/** @typedef {import('./data.mjs').Row} Row */
 
 /** @type {(keyof State)[]} */
-const stateKeys = ['domain', 'benchmark', 'version', 'model', 'outcome', 'scope', 'q', 'analysis', 'cohorts', 'task', 'task_run', 'compare', 'page', 'view', 'tab', 'm', 'sort', 'group', 'anchor', 'dimension', 'paper', 'record'];
+const stateKeys = ['domain', 'benchmark', 'version', 'model', 'outcome', 'scope', 'q', 'analysis', 'cohorts', 'task', 'task_run', 'compare', 'page', 'view', 'tab', 'm', 'sort', 'group', 'anchor', 'dimension', 'paper', 'record', 'study', 'filter', 'pair', 'swap'];
 
 /** @param {URLSearchParams} params @returns {State} */
 function fromParams(params) {
@@ -16,6 +15,8 @@ function fromParams(params) {
   state.group = ['model', 'task', 'domain', 'outcome'].includes(state.group) ? state.group : '';
   state.dimension = ['overview', 'checks', 'conversation', 'tools', 'resources', 'setup'].includes(state.dimension) ? state.dimension : 'overview';
   state.paper = state.paper === 'expanded' ? 'expanded' : '';
+  if (!['craft-only', 'standard-only'].includes(state.filter)) state.filter = '';
+  if (state.swap !== '1') state.swap = '';
   return state;
 }
 
@@ -25,6 +26,7 @@ export function emptyState() {
 
 /** @param {State} state @returns {(keyof State)[]} */
 function queryKeys(state) {
+  if (state.study) return state.pair ? ['study', 'pair', 'filter', 'swap', 'dimension', 'anchor'] : ['study', 'filter'];
   if (state.task_run) return state.compare ? ['scope', 'dimension', 'm', 'anchor'] : ['scope', 'tab', 'm', 'anchor'];
   if (state.task) return ['scope', 'tab', 'record'];
   return ['version', 'model', 'outcome', 'scope', 'q', 'analysis', 'cohorts', 'page', 'sort', 'paper', ...(state.view === 'runs' ? /** @type {const} */ (['group']) : [])];
@@ -35,8 +37,8 @@ function viewId(path) {
   return path.slice(path.lastIndexOf('/') + 1, path.lastIndexOf('/') + 17);
 }
 
-/** @param {Row[]} rows @param {string | URL} root */
-export function createRouter(rows, root) {
+/** @param {import('./data.mjs').Catalog} catalog @param {string | URL} root */
+export function createRouter({rows, studies}, root) {
   const base = new URL(root);
   const runIds = new Map(rows.map(row => [row.task_run_id, viewId(row.record_path)]));
   const taskIds = new Map(rows.map(row => [row.task_key, viewId(row.task_view_path)]));
@@ -73,6 +75,17 @@ export function createRouter(rows, root) {
       params.set('view', viewOnly ? parts[1] : parts[2] ?? 'tasks');
     }
     const parsed = fromParams(params);
+    const study = studies.find(item => item.id === parsed.study);
+    if (study && !parsed.task_run && !parsed.task &&
+        ((parts[0] === 'compare' && parsed.pair) ||
+         (parsed.view === 'runs' && parsed.benchmark === study.benchmark && parsed.domain === study.domain))) {
+      const pair = parts[0] === 'compare' ? parsed.pair : '';
+      const dimension = pair && !['overview', 'conversation', 'tools', 'setup'].includes(params.get('dimension') ?? '')
+        ? 'conversation' : parsed.dimension;
+      return {...emptyState(), benchmark: study.benchmark, domain: study.domain, view: 'runs', study: study.id,
+        filter: parsed.filter, ...(pair ? {pair, dimension, swap: parsed.swap, anchor: parsed.anchor} : {})};
+    }
+    parsed.study = '';
     const state = {...emptyState(), benchmark: parsed.benchmark, domain: parsed.domain, view: parsed.view,
       task: parsed.task_run ? '' : parsed.task, task_run: parsed.task_run, compare: parsed.compare,
       ...Object.fromEntries(queryKeys(parsed).map(key => [key, parsed[key]]))};
@@ -101,7 +114,9 @@ export function createRouter(rows, root) {
         params.set('b', runIds.get(state.compare) ?? state.compare);
       }
     }
+    if (state.pair) path = 'compare/';
     const defaults = emptyState();
+    if (state.pair) defaults.dimension = 'conversation';
     for (const key of queryKeys(state)) {
       const value = state[key];
       if (value === defaults[key] || value === '' || (state.task && key === 'tab' && value === 'verdict')) continue;

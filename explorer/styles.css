@@ -599,3 +599,58 @@ mark { background: var(--note-tint); color: var(--ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
 }
+
+#experiments, .pair-filters, .pair-navigation, .mark-links { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
+#experiments { margin: 14px 0 20px; }
+#experiments a, .pair-filters a { padding: 7px 12px; border-radius: 6px; color: var(--muted); }
+#experiments a[aria-current], .pair-filters a[aria-current] { background: var(--accent-tint); color: var(--accent); font-weight: 600; }
+#experiments a:hover, .pair-filters a:hover { color: var(--accent-hover); }
+.study-summary { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: 22px; padding: 20px; margin-bottom: 24px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; }
+.study-summary h2 { margin: 0 0 6px; font-size: 18px; }
+.study-summary p { margin: 2px 0; }
+.study-summary a { display: inline-block; margin-top: 8px; }
+.study-rates > div { display: grid; grid-template-columns: 96px 1fr 90px; align-items: center; gap: 10px; margin: 9px 0; }
+.study-rates strong, .study-rates p { text-align: right; font-variant-numeric: tabular-nums; }
+.study-rates meter { width: 100%; height: 20px; }
+.study-rates meter::-webkit-meter-bar { background: var(--soft-border); border: none; }
+.study-rates meter::-webkit-meter-optimum-value { background: var(--accent); }
+.study-rates meter::-moz-meter-bar { background: var(--accent); }
+.pair-filters { margin: 0 0 12px; }
+.pair-table { font-variant-numeric: tabular-nums; }
+.pair-table a { font-weight: 600; }
+.policy-violation, .policy-clear, .premise-label { display: inline-block; border-radius: 4px; padding: 3px 7px; font-size: 12px; font-weight: 550; }
+.policy-violation { color: var(--fail); background: var(--fail-tint); }
+.policy-clear { color: var(--pass); background: var(--pass-tint); }
+.pair-navigation { gap: 14px; margin-bottom: 12px; }
+.pair-navigation a:first-child { margin-right: auto; }
+.study-text { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 96ch; margin: 0 0 10px; }
+.study-grid[data-dimension="setup"] { display: none; }
+#inspection:has(.study-grid), .study-side { scroll-margin-top: calc(var(--navigation-height) + 14px); }
+.other-side { display: none; }
+@media (max-width: 1023px) {
+  .other-side { display: inline-flex; align-items: center; min-height: 32px; }
+}
+.study-side { align-content: start; grid-template-columns: minmax(0, 1fr); gap: 0; border: 1px solid var(--border); border-radius: 10px; }
+.side-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.side-summary h2 { margin: 0 auto 0 0; font-size: 16px; }
+.mark-links { flex-basis: 100%; gap: 5px 12px; min-height: 20px; font-size: 12px; }
+.premise-label { color: var(--note); background: var(--note-tint); }
+.false-premise > .message-content { border-left: 3px solid var(--note); }
+.policy-flag { border-color: var(--fail); }
+.policy-flag summary, .policy-explanation { background: var(--fail-tint); color: var(--fail); }
+.policy-explanation { margin: 0; padding: 4px 12px 10px; font-size: 13px; }
+@media (max-width: 900px) {
+  .study-summary { grid-template-columns: 1fr; gap: 8px; padding: 14px; }
+}
+@media (max-width: 639px) {
+  #experiments, .pair-filters { gap: 3px; font-size: 12px; }
+  #experiments a, .pair-filters a { padding: 9px 7px; }
+  #study .section-heading p { display: block; }
+  .study-rates > div { grid-template-columns: 87px 1fr 86px; font-size: 12px; }
+  .pair-navigation { gap: 9px; font-size: 12px; }
+  .pair-navigation a:first-child { flex-basis: 100%; }
+  .pair-table :is(td, th) { padding: 10px 5px; font-size: 11px; }
+  .pair-table :is(td, th):nth-child(4) { display: none; }
+  .pair-table :is(.policy-clear, .policy-violation) { font-size: 11px; padding: 3px; }
+  .mark-links:empty { display: none; }
+}

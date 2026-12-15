@@ -7,7 +7,7 @@
  * @typedef {{id: string, status: CheckStatus, scored: boolean | null, excluded: boolean | null}} Check
  * @typedef {{model: string | null, [key: string]: Json | undefined}} Participant
  * @typedef {{cohort_id: string, condition_components: Component[], result_bundle_id: string, source_role: string,
- * source_dates: string[], source: Source, config: Source, evaluated_agent: Participant, user_simulator: Participant | null,
+ * origin: string, submission_id: string | null, source_dates: string[], source: Source, config: Source, evaluated_agent: Participant, user_simulator: Participant | null,
  * selection_note: string | null, experiment: Json, completeness: Json}} Cohort
  * @typedef {{task_run_id: string, task_id: string, task_key: string, record_path: string, task_view_path: string, message_count: number, benchmark: string,
  * benchmark_version: string, domain: string, evaluated_agent_model: string, user_simulator_model: string | null,
@@ -16,7 +16,16 @@
  * reward_basis_differs: boolean, policy_path: string | null, annotation_count: number, annotation_labels: string[],
  * trial_index: number | null, task_run_seed: number | null, result_bundle_id: string, cost_usd: number | null,
  * evaluated_agent_tool_calls: number, user_simulator_tool_calls: number, termination_reason: string | null}} Row
- * @typedef {{schema_version: number, rows: Row[], cohorts: Record<string, Cohort>, coverage: Record<string, {unmatched_ids: unknown[]}>}} Catalog
+ * @typedef {{label: string, reward: number, rule: string | null}} Side
+ * @typedef {{task_id: string, record_path: string, standard: Side, craft: Side}} Pair
+ * @typedef {{id: string, benchmark: string, domain: string, evaluated_agent_model: string, user_simulator_model: string,
+ * setup: {standard: string, craft: string, method: string}, total: number, violations: {standard: number, craft: number}, pairs: Pair[],
+ * source: {author: string, url: string, commit: string, sha256: string}}} Study
+ * @typedef {{sequence: number, kind: 'false_premise' | 'violation' | 'truncated_result' | 'truncated_arguments', call?: number, text?: string}} Mark
+ * @typedef {{trajectory: {messages: Message[]}, evidence: Mark[]}} Excerpt
+ * @typedef {{view_schema_version: number, study: string, task_id: string, source_fragment: string, goal: string, planner: string, avoid: string,
+ * standard: Excerpt, craft: Excerpt}} PairView
+ * @typedef {{schema_version: number, studies: Study[], rows: Row[], cohorts: Record<string, Cohort>, coverage: Record<string, {unmatched_ids: unknown[]}>}} Catalog
  * @typedef {{id: string | null, name: string, arguments: Json, requestor: string | null}} ToolCall
  * @typedef {{sequence: number, role: string, participant: string, content: Json, reasoning: Json, thinking_blocks: Json,
  * tool_calls: ToolCall[], tool_call_id: string | null, requestor: string | null, tool_error: boolean | null,
@@ -38,7 +47,7 @@
  * created_at?: string | null, method?: Json}, source: Source, join_method: Json}} Annotation
  * @typedef {{domain: string, benchmark: string, version: string, model: string, outcome: string, scope: string, q: string,
  * analysis: string, cohorts: string, task: string, task_run: string, compare: string, page: number, view: string, tab: string,
- * m: string, sort: string, group: string, anchor: string, dimension: string, paper: string, record: string}} State
+ * study: string, pair: string, filter: string, swap: string, m: string, sort: string, group: string, anchor: string, dimension: string, paper: string, record: string}} State
  */
 
 /** @param {string} path @param {string | URL} root */
@@ -62,7 +71,7 @@ export function viewUrl(path, root) {
 
 /** @param {Catalog} catalog @param {string | URL} root */
 export function validateCatalog(catalog, root) {
-  if (catalog.schema_version !== 1 || !Array.isArray(catalog.rows) || !catalog.cohorts || !catalog.coverage) {
+  if (catalog.schema_version !== 1 || !Array.isArray(catalog.rows) || !Array.isArray(catalog.studies) || !catalog.cohorts || !catalog.coverage) {
     throw new Error('Unsupported explorer catalog. Rebuild it with tools/build_explorer.py.');
   }
   const ids = new Set();
@@ -76,7 +85,41 @@ export function validateCatalog(catalog, root) {
     if (row.policy_path !== null) viewUrl(row.policy_path, root);
     ids.add(row.task_run_id);
   }
+  for (const study of catalog.studies) {
+    if (new URL(study.source.url).protocol !== 'https:') throw new Error('Invalid study source URL.');
+    const tasks = new Set();
+    for (const pair of study.pairs) {
+      if (tasks.has(pair.task_id) || Boolean(pair.standard.rule) === Boolean(pair.craft.rule)) {
+        throw new Error('Invalid or duplicate study comparison.');
+      }
+      viewUrl(pair.record_path, root);
+      tasks.add(pair.task_id);
+    }
+  }
   return catalog;
+}
+
+/** @param {Study} study @param {string} filter */
+export function studyPairs(study, filter) {
+  return study.pairs.filter(pair => !filter || (pair.craft.rule ? 'craft-only' : 'standard-only') === filter);
+}
+
+/** @param {PairView} view @param {Study} study @param {Pair} pair */
+export function validatePair(view, study, pair) {
+  if (view.view_schema_version !== 1 || view.study !== study.id || view.task_id !== pair.task_id) {
+    throw new Error('Study comparison identity mismatch.');
+  }
+  for (const side of [view.standard, view.craft]) {
+    for (const mark of side.evidence) {
+      const message = side.trajectory.messages[mark.sequence];
+      const call = mark.kind === 'violation' || mark.kind === 'truncated_arguments';
+      if (!message || message.sequence !== mark.sequence ||
+          (call && (mark.call === undefined || !message.tool_calls[mark.call])) ||
+          (mark.kind === 'false_premise' && message.role !== 'user') ||
+          (mark.kind === 'truncated_result' && message.role !== 'tool')) throw new Error('Invalid study evidence anchor.');
+    }
+  }
+  return view;
 }
 
 /** @param {Row[]} rows @param {Partial<State>} state */
@@ -165,11 +208,11 @@ export function groupTaskRuns(rows, by) {
 /** Group display columns, not experimental conditions. Every cohort and task run stays distinct.
  * @param {Row[]} rows @param {Record<string, Cohort>} cohorts */
 export function matrixColumns(rows, cohorts) {
-  const columns = new Map(/** @type {[string, {model: string, version: string, sourceRole: string, dates: string[], cohortIds: string[]} ][]} */ ([]));
+  const columns = new Map(/** @type {[string, {model: string, version: string, sourceRole: string, origin: string, submissionId: string | null, dates: string[], cohortIds: string[]} ][]} */ ([]));
   for (const row of rows) {
     const dates = [...new Set(cohorts[row.cohort_id].source_dates)].sort();
-    const key = JSON.stringify([row.evaluated_agent_model, row.benchmark_version, row.source_role, dates]);
-    if (!columns.has(key)) columns.set(key, {model: row.evaluated_agent_model, version: row.benchmark_version, sourceRole: row.source_role, dates, cohortIds: []});
+    const key = JSON.stringify([row.evaluated_agent_model, row.benchmark_version, row.source_role, dates, cohorts[row.cohort_id].origin, cohorts[row.cohort_id].submission_id]);
+    if (!columns.has(key)) columns.set(key, {model: row.evaluated_agent_model, version: row.benchmark_version, sourceRole: row.source_role, origin: cohorts[row.cohort_id].origin, submissionId: cohorts[row.cohort_id].submission_id, dates, cohortIds: []});
     const column = columns.get(key);
     if (column && !column.cohortIds.includes(row.cohort_id)) column.cohortIds.push(row.cohort_id);
   }
@@ -315,4 +358,12 @@ export function taskMatrix(rows, sort = '') {
       : sort === 'disagree' ? disagreement(b) - disagreement(a) : 0;
     return difference || a[0].task_id.localeCompare(b[0].task_id);
   });
+}
+
+
+/** @param {Response} response @param {boolean} compressed @returns {Promise<unknown>} */
+export async function decodeJsonResponse(response, compressed) {
+  if (!compressed) return response.json();
+  if (!response.body) throw new Error('Empty compressed JSON response.');
+  return new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).json();
 }

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en">
-  <head>
+  <head><meta name="explorer-data-encoding" content="gzip">
     <base href="../../">
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,9 +8,9 @@
     <meta name="color-scheme" content="light">
     <title>Benchmark Explorer</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234c50b8'/%3E%3Cpath d='M9 10h14M9 16h9M9 22h12' stroke='white' stroke-width='2.5'/%3E%3C/svg%3E">
-    <link rel="stylesheet" href="explorer/styles.css?v=20261119.1">
-    <script type="importmap">{"imports":{"./explorer/data.mjs":"./explorer/data.mjs?v=20261119.1","./explorer/paper-results.mjs":"./explorer/paper-results.mjs?v=20261119.1","./explorer/routes.mjs":"./explorer/routes.mjs?v=20261119.1"}}</script>
-    <script type="module" src="explorer/app.mjs?v=20261119.1"></script>
+    <link rel="stylesheet" href="explorer/styles.css?v=20261215.1">
+    <script type="importmap">{"imports":{"./explorer/data.mjs":"./explorer/data.mjs?v=20261215.1","./explorer/paper-results.mjs":"./explorer/paper-results.mjs?v=20261215.1","./explorer/routes.mjs":"./explorer/routes.mjs?v=20261215.1"}}</script>
+    <script type="module" src="explorer/app.mjs?v=20261215.1"></script>
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to content</a>
@@ -40,6 +40,8 @@
       </header>
 
     <main id="main-content" class="page-main" tabindex="-1">
+      <nav id="experiments" aria-label="Experiment" hidden></nav>
+      <section id="study" aria-label="Published comparisons" hidden></section>
       <form id="filters" class="toolbar" aria-label="Filter task runs">
         <div class="filter-field" hidden>
           <label for="benchmark">Benchmark</label>
@@ -51,7 +53,7 @@
           <input id="query" name="query" type="search" placeholder="Search tasks and descriptions…" autocomplete="off">
         </div>
         <div class="filter-field">
-          <label for="model">Local model</label>
+          <label for="model">Model</label>
           <select id="model" name="model"><option value="">All models</option></select>
         </div>
         <div class="filter-field">
