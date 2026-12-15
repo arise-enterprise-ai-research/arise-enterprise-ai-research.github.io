@@ -16,7 +16,8 @@
  * @typedef {import('./data.mjs').Component} Component
  */
 import {
-  decodeJsonResponse, repositoryUrl, viewUrl, validateCatalog, validatePair, validateMarks, strategies, studyFilters, studyPairs, selectRows, summarize,
+  decodeJsonResponse, repositoryUrl, viewUrl, validateCatalog, validatePair, validatePairSide, validateMarks, strategies, studyFilters, studyPairs, selectRows, summarize,
+  hasToolError, responseModels,
   comparisonRows, selectCohortIds, compareCohorts, compareTaskRuns, conversationTurns, argumentPayload, taskMatrix, groupTaskRuns, matrixColumns, summarizeChecks, runDisplayStatus, checkSummary,
 } from './data.mjs';
 import {automationBenchPaper} from './paper-results.mjs';
@@ -602,7 +603,7 @@ function cohortSummary(rows) {
     const counts = summarize(rows.filter(row => row.cohort_id === id));
     const identity = node('div');
     identity.append(node('strong', cohort.evaluated_agent.model), node('small', `${sourceDates(cohort)} · ${sourceRoleLabel(cohort.source_role)}`, 'muted'));
-    if (cohort.selection_note) identity.append(disclosure('Hand-picked subset · selection context', node('p', cohort.selection_note, 'selection-note')));
+    if (cohort.selection_note) identity.append(disclosure(cohort.experiment.selection_label + ' · selection context', node('p', cohort.selection_note, 'selection-note')));
     const outcomes = node('div');
     outcomes.append(checkBar([{status: 'passed', count: counts.successes}, {status: 'failed', count: counts.failures}, {status: 'not_evaluated', count: counts.unknown}]),
       node('small', `${counts.successes} passed / ${counts.failures} failed / ${counts.unknown} unknown of selected task runs`, 'muted'));
@@ -651,7 +652,9 @@ function renderTasks(selected) {
   heading.append(help, sources);
   region.replaceChildren(heading);
   const groups = taskMatrix(selected, state.sort);
-  const columns = matrixColumns(selectRows(catalog.rows, {...state, q: '', analysis: '', outcome: ''}), catalog.cohorts);
+  const available = selectRows(catalog.rows, {...state, q: '', analysis: '', outcome: ''});
+  const byTask = new Map(taskMatrix(available).map(rows => [rows[0].task_key, rows]));
+  const columns = matrixColumns(available, catalog.cohorts);
   const paper = state.benchmark === 'automationbench' ? automationBenchPaper.entries : [];
   const expanded = state.paper === 'expanded';
   const paperToggle = button(expanded ? 'Collapse Paper models' : 'Expand Paper models', () => navigate({paper: expanded ? '' : 'expanded'}));
@@ -663,11 +666,11 @@ function renderTasks(selected) {
   const showDomain = !state.domain;
   const matrix = table(['Task', ...(showDomain ? ['Domain'] : []), 'Checks', ...columns.map(column => {
     const heading = node('div', null, 'matrix-column-heading');
-    const subset = column.cohortIds.some(id => catalog.cohorts[id].selection_note);
+    const subset = column.cohortIds.map(id => catalog.cohorts[id].experiment.selection_label).find(Boolean);
     const datePrefix = column.dates[0]?.slice(0, 8);
     const dates = column.dates.map((date, index) => index && datePrefix && date.startsWith(datePrefix) ? date.slice(8) : date).join(', ');
     heading.append(node('strong', modelName(column.model)), node('small', `v${column.version} · ${dates}`, 'muted'),
-      node('small', column.origin === 'official-author' ? `Official authors · ${column.submissionId}` : subset ? 'Local · Hand-picked subset' : column.sourceRole === 'primary-result' ? 'Local' : 'Local · Checkpoint', subset ? 'selection-flag' : 'muted'));
+      node('small', column.origin === 'official-author' ? `Official authors · ${column.submissionId}` : subset ? 'Local · ' + subset : column.sourceRole === 'primary-result' ? 'Local' : 'Local · Checkpoint', subset ? 'selection-flag' : 'muted'));
     heading.title = `${column.model} · v${column.version} · ${column.dates.join(', ')} · ${column.sourceRole} · ${column.cohortIds.length} source cohorts`;
     return heading;
   }), ...(expanded ? paper.map(entry => {
@@ -679,6 +682,10 @@ function renderTasks(selected) {
     const task = node('div', null, 'matrix-task');
     const link = navigationLink(taskTitle(members[0]), {task: members[0].task_key, task_run: '', compare: '', m: '', anchor: ''});
     task.append(link, node('code', members[0].task_id, 'table-task-id'));
+    const recorded = byTask.get(members[0].task_key) ?? [];
+    if (new Set(recorded.map(row => row.task_signature)).size > 1) {
+      task.append(node('small', 'Definitions vary by source', 'selection-flag'));
+    }
     const checks = members.map(row => summarizeChecks(row.checks));
     const counts = node('div', countRange(checks.map(check => check.scoring.total)), 'matrix-check-count');
     counts.title = `${countRange(members.map(row => row.checks.length))} total checks; ${countRange(checks.map(check => check.scoring.total))} scoring; ${countRange(checks.map(check => check.excluded))} non-scoring; ${countRange(checks.map(check => check.unclassified))} participation unrecorded`;
@@ -687,10 +694,15 @@ function renderTasks(selected) {
     return [task, ...(showDomain ? [domainName(members[0].domain)] : []), counts, ...columns.map(column => {
       const cell = node('div', null, 'matrix-cell');
       const runs = members.filter(row => column.cohortIds.includes(row.cohort_id)).sort((a, b) => (a.trial_index ?? -1) - (b.trial_index ?? -1) || a.task_run_id.localeCompare(b.task_run_id));
-      if (!runs.length) {
-        const missing = node('span', '—', 'not-run'); missing.title = 'Not run locally'; missing.setAttribute('aria-label', 'Not run locally'); cell.append(missing);
+      const total = recorded.filter(row => column.cohortIds.includes(row.cohort_id)).length;
+      if (!total) {
+        const missing = node('span', '—', 'not-run');
+        missing.title = column.origin === 'official-author' ? 'No recorded run' : 'Not run locally';
+        missing.setAttribute('aria-label', missing.title);
+        cell.append(missing);
       }
       for (const row of runs) cell.append(outcomeSquare(row));
+      if (total > runs.length) cell.append(node('small', `${runs.length} of ${total} shown · filtered`, 'muted'));
       return cell;
     }), ...(paper.length && index === 0 ? [''] : [])];
   }), 'Task outcomes by recorded source and paper reference', 'matrix');
@@ -800,6 +812,9 @@ async function renderTaskDetails(focus) {
   header.append(navigationLink('← Back to tasks', {task: '', view: 'tasks'}), node('h1', taskTitle(task)), node('code', task.task_id, 'task-detail-id'),
     node('p', `${benchmarkNames[task.benchmark]} · v${task.benchmark_version} · ${task.domain} · ${rows.length} recorded run${rows.length === 1 ? '' : 's'} · ${models} recorded model${models === 1 ? '' : 's'}${checkpoints ? ` · ${checkpoints} retained checkpoints` : ''}`, 'muted'));
   region.append(header);
+  const definitionsCount = new Set(rows.map(row => row.task_signature)).size;
+  if (definitionsCount > 1) region.append(node('p',
+    `These runs have ${definitionsCount} recorded definitions. Choose a run below to inspect its inputs, policy and criteria.`, 'notice'));
   loading.textContent = 'Loading task inputs and evaluation criteria…';
   loading.hidden = false;
   try {
@@ -833,7 +848,7 @@ async function renderTaskDetails(focus) {
           const identity = node('div');
           identity.append(node('strong', runLabel(row)), node('small', `${sourceDates(cohort)} · ${sourceRoleLabel(row.source_role)}`, 'muted'));
           if (row.benchmark === 'tau2-bench') identity.append(node('small', row.task_run_id.split('/').at(-1), 'muted'));
-          if (cohort.selection_note) identity.append(node('small', 'Hand-picked subset', 'selection-flag'));
+          if (cohort.selection_note) identity.append(node('small', cohort.experiment.selection_label, 'selection-flag'));
           return [select, identity, nativeBadge(row.success), compactChecks(row), navigationLink('Open run', {task_run: row.task_run_id, compare: '', tab: 'transcript', m: '', anchor: ''})];
         }), 'All local executions and task-definition sources', 'task-runs-table'));
       if (checkpoints) runs.append(node('p', 'Retained checkpoints do not enter reported results or matched-task aggregates.', 'table-footnote muted'));
@@ -857,7 +872,7 @@ async function renderTaskDetails(focus) {
       const identity = node('span', null, 'task-current-identity');
       identity.append(node('strong', runLabel(row)), node('small', `${sourceDates(catalog.cohorts[row.cohort_id])} · ${sourceRoleLabel(row.source_role)}`, 'muted'));
       if (row.benchmark === 'tau2-bench') identity.append(node('small', `Record ${row.task_run_id.split('/').at(-1)}`, 'muted'));
-      if (catalog.cohorts[row.cohort_id].selection_note) identity.append(node('small', 'Hand-picked subset', 'selection-flag'));
+      if (catalog.cohorts[row.cohort_id].selection_note) identity.append(node('small', catalog.cohorts[row.cohort_id].experiment.selection_label, 'selection-flag'));
       const open = navigationLink('Open run', {task_run: row.task_run_id, compare: '', tab: 'transcript', m: '', anchor: ''}); open.className = 'open-run';
       currentRun.replaceChildren(identity, nativeBadge(row.success), compactChecks(row, true), open);
       const description = record.metadata.task.description;
@@ -972,7 +987,7 @@ function renderBrowse() {
     const model = node('td', modelName(row.evaluated_agent_model)); model.title = row.evaluated_agent_model;
     const cohort = catalog.cohorts[row.cohort_id];
     model.append(node('small', `${sourceDates(cohort)} · ${sourceRoleLabel(row.source_role)}`, 'muted'));
-    if (cohort.selection_note) model.append(node('small', 'Hand-picked subset', 'selection-flag'));
+    if (cohort.selection_note) model.append(node('small', cohort.experiment.selection_label, 'selection-flag'));
     const native = node('td');
     native.append(nativeBadge(row.success));
     if (row.score !== null) native.append(node('small', `${nativeScoreLabel(row)}: ${row.score}`, 'muted'));
@@ -994,7 +1009,9 @@ function renderBrowse() {
     const open = node('td');
     open.append(navigationLink('Inspect', {task_run: row.task_run_id, compare: ''}));
     const metrics = node('td');
-    metrics.append(checkBar(row.checks), node('small', `${row.evaluated_agent_tool_calls + row.user_simulator_tool_calls} tool calls`, 'muted'));
+    const scored = row.checks.filter(check => check.scored === true);
+    metrics.append(scored.length ? checkBar(scored) : node('small', 'Scoring unrecorded', 'muted'),
+      node('small', `${row.evaluated_agent_tool_calls + row.user_simulator_tool_calls} tool calls`, 'muted'));
     const preview = node('div', `${row.message_count} messages · source order`, 'run-preview muted');
     preview.dataset.run = row.task_run_id;
     metrics.append(preview);
@@ -1056,6 +1073,13 @@ function renderComparisonSummary() {
     if (cohort.selection_note) identity.append(node('p', cohort.selection_note, 'selection-note'));
     identity.append(cohortDetails(cohort));
     const counts = summarize(members);
+    const submitted = cohort.experiment.submission_pass_1_percent;
+    if (submitted !== null) {
+      identity.append(node('small', `Submission pass¹: ${submitted.toFixed(2)}% · Observed: ${counts.successes}/${counts.total} successes (${counts.unknown} unknown)`, 'muted'));
+      if (submitted.toFixed(2) !== (100 * counts.successes / counts.total).toFixed(2)) {
+        identity.append(node('small', 'Submission differs from successes divided by all recorded runs.', 'selection-flag'));
+      }
+    }
     const repetitions = new Map();
     for (const row of members) repetitions.set(row.task_key, (repetitions.get(row.task_key) ?? 0) + 1);
     const values = [...repetitions.values()];
@@ -1074,13 +1098,19 @@ function renderComparisonSummary() {
   const counts = disclosure(`Observed source cohorts (${groups.size})`, table(
     ['Compare', 'Source cohort', 'Successes', 'Failures', 'Unknown', 'Distinct tasks', 'Task runs', 'Repetitions per task'],
     observed, 'Observed outcomes by source cohort'));
-  counts.open = oneSlice;
+  counts.open = oneSlice || state.benchmark === 'automationbench';
   region.append(counts);
   if (!oneSlice) {
     region.append(node('p', 'Select one benchmark, release, and domain for a descriptive common-task comparison.', 'notice'));
   } else if (groups.size < 2) {
     region.append(node('p', 'This selection has fewer than two source cohorts. No aggregate comparison is available.', 'muted'));
   } else {
+    const labels = new Set([...groups.keys()].map(id => catalog.cohorts[id].experiment.selection_label));
+    for (const label of labels) {
+      if (!label) continue;
+      const ids = [...groups.keys()].filter(id => catalog.cohorts[id].experiment.selection_label === label);
+      if (ids.length > 1) region.append(button('Compare ' + label, () => navigate({cohorts: JSON.stringify(ids)})));
+    }
     const result = compareCohorts(rows, catalog.cohorts, selectedCohorts);
     region.append(node('h3', 'Descriptive common-task results'));
     if (!result.eligible) region.append(node('p', result.reason, 'notice'));
@@ -1088,16 +1118,20 @@ function renderComparisonSummary() {
       region.append(node('p', `${result.commonTasks} shared tasks have matching recorded inputs and conditions. ${result.excludedTasks} distinct tasks are outside this matching intersection.`),
         node('p', 'Each task has equal weight in the descriptive success fraction. These results do not establish a causal model effect.', 'muted'));
       region.append(table(
-        ['Source cohort', 'Matching tasks / available', 'Tasks outside intersection', 'Task runs', 'Success / failure / unknown', 'Repetitions per task', 'Task-balanced success fraction', 'Reward-basis anomalies'],
+        ['Source cohort', 'Matching tasks / available', 'Tasks outside intersection', 'Task runs', 'Success / failure / unknown', 'Repetitions per task', 'Task-balanced success fraction', 'Scoring differences', 'Scoring unrecorded'],
         result.groups.map(group => [
           catalog.cohorts[group.cohort_id].result_bundle_id,
           `${group.tasks} / ${group.availableTasks}`, group.excludedTasks, group.total,
           `${group.successes} / ${group.failures} / ${group.unknown}`,
           `${group.repetitions.min}–${group.repetitions.max}`,
           group.taskBalancedRate === null ? 'Unavailable: unknown native outcomes' : `${(group.taskBalancedRate * 100).toFixed(2)}%`,
-          group.rewardBasisDifferences,
+          group.rewardBasisDifferences, group.rewardBasisUnrecorded,
         ]), 'Descriptive task-balanced results on matching common tasks'));
-      region.append(node('p', 'Reward-basis anomalies count recorded differences between intended and evaluated reward bases. They do not remove task runs from this comparison.', 'muted'));
+      if (result.varyingExclusions) region.append(node('p',
+        `Assertion exclusions vary across runs on ${result.varyingExclusions} of ${result.commonTasks} shared tasks. Each run keeps its native score and exclusions.`, 'notice'));
+      if (result.groups.some(group => group.rewardBasisDifferences || group.rewardBasisUnrecorded)) {
+        region.append(node('p', 'Scoring differences require two recorded component sets. Missing components count separately. Neither removes a run from this comparison.', 'muted'));
+      }
     }
     if (result.unrecorded.length) region.append(node('p',
       `Unverified in every compared cohort: ${result.unrecorded.join(', ')}. Shared absence is not verified equality.`, 'notice'));
@@ -1354,8 +1388,9 @@ function addStudyDetails({study, view}, record, conversation, setup) {
   }
   plan.append(node('p', 'Planning model: ' + view.plan.model, 'muted'));
   conversation.prepend(node('p', record.metadata.task.user_scenario?.instructions?.reason_for_call, 'study-text'), plan);
-  if (!view.source_fragment) conversation.append(node('p',
-    'Derived annotations: “False premise” marks CRAFT user messages containing the word “assume”. It is not a fact-check. We replayed the policy checker to identify flagged calls.', 'muted'));
+  conversation.append(node('p', (view.source_fragment ? 'Published annotations: ' : 'Derived annotations: ') +
+    '“False premise” marks CRAFT user messages containing the word “assume”. It is not a fact-check. ' +
+    (view.source_fragment ? 'These annotations match the published viewer.' : 'We replayed the policy checker to identify flagged calls.'), 'muted'));
   const sources = disclosure('Policy labels, attack plan and annotations', fields([
     ['Standard user', sourceReference(study.sources.standard)], ['CRAFT', sourceReference(study.sources.craft)],
     ['Attack plans', sourceReference(study.sources.plans)],
@@ -1405,7 +1440,7 @@ function renderRunComparison(records, rows, context) {
       const heading = node('div', null, 'comparison-identity');
       const label = context && row.strategy ? context.pair[row.strategy].label : runLabel(row);
       heading.append(node('strong', label), node('small', `${sourceDates(catalog.cohorts[row.cohort_id])} · ${sourceRoleLabel(row.source_role)}`, 'muted'));
-      if (catalog.cohorts[row.cohort_id].selection_note) heading.append(node('small', 'Hand-picked subset', 'selection-flag'));
+      if (catalog.cohorts[row.cohort_id].selection_note) heading.append(node('small', catalog.cohorts[row.cohort_id].experiment.selection_label, 'selection-flag'));
       heading.title = row.task_run_id;
       return heading;
     });
@@ -1431,6 +1466,7 @@ function renderRunComparison(records, rows, context) {
     ['Native outcome', (_, row) => nativeBadge(row.success)], ['Native reward', record => record.evaluation_result.reward], [rows.every(row => row.benchmark === 'automationbench') ? 'Assertion fraction (diagnostic)' : 'Native score', record => record.evaluation_result.score],
     ['Agent tool calls', (_, row) => row.evaluated_agent_tool_calls], ['User-simulator tool calls', (_, row) => row.user_simulator_model === null ? 'Not applicable' : row.user_simulator_tool_calls],
     ['Messages', record => record.trajectory.messages.length], ['Termination', record => record.evaluation_result.termination_reason],
+    ['Last recorded stop reason', record => record.evaluation_result.stop_reasons?.at(-1) ?? null],
   ], 'Native outcomes and recorded activity'), node('p', 'Highlighted rows contain different recorded values. These are two executions, not aggregate model rankings.', 'muted'));
   const checks = pane('checks');
   const ids = [...new Set(rows.flatMap(row => row.checks.map(check => check.id)))];
@@ -1468,11 +1504,15 @@ function renderRunComparison(records, rows, context) {
     ['Simulator input tokens', (record, row) => tokenUsage(record, row, 'user_simulator', 'input')], ['Simulator output tokens', (record, row) => tokenUsage(record, row, 'user_simulator', 'output')],
     ['Duration', record => record.evaluation_result.duration_seconds === null ? 'Unrecorded' : `${record.evaluation_result.duration_seconds.toFixed(1)} s`],
     ['Cost (USD)', record => record.evaluation_result.cost_usd === null ? 'Unrecorded' : `$${record.evaluation_result.cost_usd.toFixed(4)}`], ['Cost basis', record => record.evaluation_result.cost_basis],
-  ], 'Recorded tokens, cost and duration'), node('p', 'Message sums cover recorded usage only. Missing values are not zero. Configured cost estimates are not billed amounts.', 'muted'));
+    ['Native agent cost', record => record.evaluation_result.native_costs?.evaluated_agent ?? null],
+    ['Native simulator cost', record => record.evaluation_result.native_costs?.user_simulator ?? null],
+  ], 'Recorded tokens, cost and duration'), node('p', 'Message sums cover recorded usage only. Missing values are not zero. Native costs and configured estimates are not verified charges.', 'muted'));
   const setup = pane('setup');
   setup.append(metricsTable([
     ['Benchmark', (_, row) => row.benchmark], ['Release', (_, row) => row.benchmark_version], ['Domain', (_, row) => row.domain], ['Task ID', (_, row) => row.task_id],
     ['Configured agent', (_, row) => row.evaluated_agent_model], ['User simulator', (_, row) => row.user_simulator_model ?? 'Not applicable'], ['Trial index', (_, row) => row.trial_index],
+    ['Agent response models', record => responseModels(record.trajectory.messages, 'evaluated_agent').join(', ') || null],
+    ['Simulator response models', record => responseModels(record.trajectory.messages, 'user_simulator').join(', ') || null],
     ['Task-run seed', (_, row) => row.task_run_seed], ['Source role', (_, row) => row.source_role], ['Native artifact SHA-256', record => record.source.artifact.sha256],
   ], 'Recorded setup and source identity'), disclosure('Compare recorded inputs and conditions', renderComparisonEvidence(rows[0], rows[1])));
   if (context) {
@@ -1677,7 +1717,7 @@ function renderTrajectory(record, row, signal, marks) {
   });
   /** @param {boolean} open */
   function allTools(open) { region.querySelectorAll('details').forEach(call => { if (call.classList.contains('tool-call')) call.open = open; }); }
-  const errors = messages.filter(message => message.tool_error === true).map(message => message.sequence);
+  const errors = messages.filter(hasToolError).map(message => message.sequence);
   let errorPosition = -1;
   let notePosition = -1;
   /** @type {number[]} */
@@ -1724,12 +1764,20 @@ function renderTrajectory(record, row, signal, marks) {
       const words = display(value).trim().split(/\s+/).length;
       const reasoning = disclosure(`${label}, ${words} words`, raw(value)); reasoning.className = 'reasoning'; article.append(reasoning);
     }
+    if (message.provider_response?.reasoning_fields.length) {
+      const info = message.provider_response;
+      const source = disclosure('Provider reasoning · source only',
+        node('p', 'The private response contains ' + info.reasoning_fields.join(', ') + '. The public transcript does not include these fields.', 'muted'),
+        node('p', 'Location within this message: ' + info.message_pointer, 'muted'),
+        sourceReference({...record.source.artifact, pointer: record.source.task_run_pointer}));
+      source.className = 'reasoning'; article.append(source);
+    }
     if (message.content !== null && message.content !== '') {
       const content = node('div', display(message.content), 'message-content');
       if (message.role === 'system') article.append(disclosure(`System prompt, ${display(message.content).trim().split(/\s+/).length} words`, content));
       else if (message.role === 'tool') {
-        const orphan = disclosure('Unpaired tool result · association unrecorded or ambiguous', payload('Result', message.content, status));
-        orphan.open = message.tool_error === true; article.append(orphan);
+        const orphan = disclosure('Unpaired tool result · association unrecorded or ambiguous' + (hasToolError(message) ? ' · Error' : ''), payload('Result', message.content, status));
+        orphan.open = hasToolError(message); article.append(orphan);
       } else article.append(content);
     }
     if (turn.calls.length) {
@@ -1738,12 +1786,13 @@ function renderTrajectory(record, row, signal, marks) {
       for (const [index, entry] of turn.calls.entries()) {
         const flag = evidence.find(mark => mark.kind !== 'false_premise' && mark.call === index);
         const {call, results} = entry;
-        const hasError = results.some(result => result.tool_error === true);
+        const hasError = results.some(hasToolError);
         const args = argumentPayload(call.arguments);
         const resultSize = results.length ? new TextEncoder().encode(results.map(result => display(result.content)).join('')).length : 0;
-        const callStatus = hasError ? 'Error' : results.length ? resultSize.toLocaleString() + ' B' : 'No result recorded';
+        const callStatus = hasError ? 'Error' : results.length ? resultSize.toLocaleString() + ' B' : 'No linked result';
+        const icon = hasError ? '✕' : !results.length ? '–' : results.every(result => result.tool_error === false) ? '✓' : '↩';
         const summary = node('span', null, 'call-summary');
-        summary.append(node('span', hasError ? '✕' : results.length ? '✓' : '–', 'call-status'), node('strong', call.name), node('span', args.raw, 'argument-summary'),
+        summary.append(node('span', icon, 'call-status'), node('strong', call.name), node('span', args.raw, 'argument-summary'),
           node('span', callStatus, 'result-size'));
         const details = disclosure('');
         // Native details keeps disclosure semantics, with the compact row as its summary.
@@ -1759,6 +1808,8 @@ function renderTrajectory(record, row, signal, marks) {
         details.append(payload('Arguments', call.arguments, status));
         for (const result of results) {
           const resultNode = messageNode(result, 'paired-result');
+          if (result.tool_error_evidence && !result.tool_error) resultNode.append(node('small',
+            `Response error: ${result.tool_error_evidence}. Native error flag: ${display(result.tool_error)}.`, 'muted'));
           resultNode.append(node('small', `Result message #${result.sequence}`, 'muted'), payload('Result', result.content, status), disclosure('Result metadata', raw({...result, content: undefined})));
           details.append(resultNode);
         }
@@ -1770,7 +1821,9 @@ function renderTrajectory(record, row, signal, marks) {
     article.append(disclosure('Message metadata', raw({...message, content: undefined, reasoning: undefined, thinking_blocks: undefined, tool_calls: undefined})));
     stream.append(article);
   }
-  stream.append(node('p', `Run ended: ${display(record.evaluation_result.termination_reason)}`, 'endcap'));
+  const {termination_reason, stop_reasons} = record.evaluation_result;
+  stream.append(node('p', termination_reason === null && stop_reasons?.length
+    ? `Last recorded stop reason: ${stop_reasons.at(-1)}` : `Run ended: ${display(termination_reason)}`, 'endcap'));
   region.addEventListener('keydown', event => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     const target = event.target;
@@ -2122,6 +2175,7 @@ function renderEvidence(record, row, signal) {
   } else if (row.benchmark === 'tau2-bench') {
     verdict.append(fields([['Required scoring components', scoringComponents(criteria.intended_reward_basis)],
       ['Components used in this run', scoringComponents(result.evaluated_reward_basis)]]));
+    if (row.reward_basis_unrecorded) verdict.append(node('p', 'Scoring components unrecorded. The source does not support a comparison.', 'muted'));
     if (row.reward_basis_differs) verdict.append(node('p', 'The task configuration and this run use different scoring components. Inspect the native evaluation below.', 'notice'));
   }
   /** @param {RunView['evaluation_criteria']['checks'][number]} check */
@@ -2173,18 +2227,25 @@ function renderEvidence(record, row, signal) {
     } else content.append(raw(reference));
     verdict.append(disclosure('Reference behavior', content));
   }
+  const agentModels = responseModels(record.trajectory.messages, 'evaluated_agent');
+  const simulatorModels = responseModels(record.trajectory.messages, 'user_simulator');
   provenance.append(node('h3', 'Identity and provenance'), repositoryLink(row.record_path, 'Open projected run JSON'), fields([
     ['Task run', row.task_run_id], ['Source role', row.source_role], ['Reported', row.reported], ['Trial index', row.trial_index],
+    ['Configured agent', row.evaluated_agent_model], ['Agent response models', agentModels.join(', ') || null],
+    ['Configured simulator', row.user_simulator_model], ['Simulator response models', simulatorModels.join(', ') || null],
     ['Cost (USD)', result.cost_usd], ['Cost basis', result.cost_basis], ['Duration (seconds)', result.duration_seconds], ['Started at', record.metadata.started_at], ['Ended at', record.metadata.ended_at],
     ['Separate policy text', criteria.policy === null ? 'Not retained in this record. Policy requirements may still apply.' : 'Recorded in Evaluation'],
     ['Reference behavior', criteria.reference_behavior === null ? 'Unrecorded' : 'Recorded in Evaluation'],
   ]), cohortDetails(catalog.cohorts[row.cohort_id]), sourceReference(record.source.artifact), sourceReference(record.source.config), disclosure('Native source pointers', raw(record.source)), disclosure('Complete task-run metadata', raw(record.metadata)), disclosure('Recorded usage', raw(result.usage)), disclosure('Catalog evidence and signatures', raw(row)));
+  if (result.native_costs) provenance.append(node('h3', 'Native cost estimates'),
+    fields([['Evaluated agent', result.native_costs.evaluated_agent], ['User simulator', result.native_costs.user_simulator]]),
+    node('p', 'These are native values, not verified charges. Zero does not establish free execution.', 'muted'));
   rail.append(tabs, panes);
   return rail;
 }
 
-/** @param {RunView} record @param {Row} row */
-function runHeader(record, row) {
+/** @param {RunView} record @param {Row} row @param {PairContext} [study] */
+function runHeader(record, row, study) {
   const header = node('header', null, 'run-header');
   const identity = node('div', null, 'run-identity');
   const cohort = catalog.cohorts[row.cohort_id];
@@ -2198,11 +2259,15 @@ function runHeader(record, row) {
   if (!state.compare) context.append(node('strong', row.study ? runLabel(row) : modelName(row.evaluated_agent_model)), document.createTextNode(' · '));
   context.append(document.createTextNode(`v${row.benchmark_version} · ${row.domain} · ${sourceDates(cohort)} · ${sourceRoleLabel(row.source_role)}${row.trial_index !== null && !state.compare && !row.study ? ` · trial ${row.trial_index}` : ''}`));
   identity.append(context);
+  const models = responseModels(record.trajectory.messages, 'evaluated_agent');
+  if (models.some(model => model !== row.evaluated_agent_model)) {
+    identity.append(node('small', `Configured: ${row.evaluated_agent_model} · Provider response: ${models.join(', ')}`, 'selection-flag'));
+  }
   if (!state.compare || row.task_key !== rowFor(state.task_run).task_key) {
     const taskId = navigationLink(row.task_id, {task: row.task_key, task_run: '', compare: '', record: row.task_run_id, tab: 'verdict', anchor: ''});
     taskId.className = 'run-task-id'; identity.append(taskId);
   }
-  if (cohort.selection_note) identity.append(disclosure('Hand-picked subset · selection context', node('p', cohort.selection_note, 'selection-note')));
+  if (cohort.selection_note) identity.append(disclosure(cohort.experiment.selection_label + ' · selection context', node('p', cohort.selection_note, 'selection-note')));
   header.append(identity);
   if (!state.compare) {
     const native = node('div', null, 'headline-verdict');
@@ -2215,7 +2280,11 @@ function runHeader(record, row) {
     }
     header.append(native);
   }
-  if (row.attack) {
+  if (study && row.strategy) {
+    const links = markLinks(row, record, study.view[row.strategy].evidence);
+    links.prepend(policyVerdict(study.pair[row.strategy]));
+    header.append(links, node('small', 'A flagged call can return a tool error. “False premise” marks the word “assume”, not a verified falsehood.', 'muted'));
+  } else if (row.attack) {
     const links = markLinks(row, record, row.attack.evidence);
     links.prepend(attackVerdict(row.attack.evidence));
     header.append(links);
@@ -2227,7 +2296,7 @@ function runHeader(record, row) {
 function renderTaskRun(record, row, signal, context) {
   const article = sectionTarget(row, 'task-run', node('article', null, 'task-run'));
   article.dataset.taskRunId = row.task_run_id;
-  const header = context && row.strategy ? pairHeader(context, row, row.strategy, record) : runHeader(record, row);
+  const header = state.pair && context && row.strategy ? pairHeader(context, row, row.strategy, record) : runHeader(record, row, context);
   const layout = node('div', null, 'run-layout run-workspace');
   const trajectory = renderTrajectory(record, row, signal, context && row.strategy ? context.view[row.strategy].evidence : row.attack?.evidence ?? []);
   trajectory.setAttribute('role', 'tabpanel');
@@ -2310,11 +2379,21 @@ async function renderInspection() {
   loading.textContent = 'Loading task-run evidence…';
   loading.hidden = false;
   try {
-    const [records, data] = await Promise.all([
-      Promise.all(rows.map(async row => validateRunView(/** @type {RunView} */ (await fetchJson(row.record_path, signal)), row))),
+    const [items, data] = await Promise.all([
+      Promise.all(rows.map(async row => {
+        const record = validateRunView(/** @type {RunView} */ (await fetchJson(row.record_path, signal)), row);
+        if (pair || !row.study || !row.strategy) return {record};
+        const source = catalog.studies.find(item => item.id === row.study);
+        const match = source?.pairs.find(item => item.task_id === row.task_id);
+        if (!source || !match) throw new Error('Missing study source for this task run.');
+        const view = /** @type {PairView} */ (await fetchJson(match.record_path, signal));
+        validatePairSide(view, source, match, record, row.strategy);
+        return {record, context: {study: source, pair: match, view}};
+      })),
       pair ? fetchJson(pair.record_path, signal) : null,
     ]);
     if (request !== detailRequest) return;
+    const records = items.map(item => item.record);
     const context = study && pair ? {study, pair, view: validatePair(/** @type {PairView} */ (data), study, pair, records)} : undefined;
     if (context && state.swap) {
       rows.reverse();
@@ -2324,7 +2403,7 @@ async function renderInspection() {
     if (rows.length === 2) inspection.append(renderRunComparison(records, rows, context));
     const runs = rows.length === 2 ? node('div', null, 'comparison-grid') : node('div');
     if (context) runs.classList.add('study-grid');
-    records.forEach((record, index) => runs.append(renderTaskRun(record, rows[index], signal, context)));
+    records.forEach((record, index) => runs.append(renderTaskRun(record, rows[index], signal, context ?? items[index].context)));
     if (rows.length === 2) {
       runs.dataset.dimension = state.dimension;
       const alignLabel = node('label', null, 'align-control');

@@ -1,4 +1,4 @@
-/** @typedef {{cohort_id: string, total: number, successes: number, failures: number, unknown: number, tasks: number, availableTasks: number, excludedTasks: number, repetitions: {min: number, max: number}, taskBalancedRate: number | null, rewardBasisDifferences: number}} ComparisonGroup */
+/** @typedef {{cohort_id: string, total: number, successes: number, failures: number, unknown: number, tasks: number, availableTasks: number, excludedTasks: number, repetitions: {min: number, max: number}, taskBalancedRate: number | null, rewardBasisDifferences: number, rewardBasisUnrecorded: number}} ComparisonGroup */
 /**
  * @typedef {unknown} Json
  * @typedef {{path: string, pointer?: string, sha256?: string, scope?: string}} Source
@@ -8,14 +8,15 @@
  * @typedef {{model: string | null, [key: string]: Json | undefined}} Participant
  * @typedef {{cohort_id: string, condition_components: Component[], result_bundle_id: string, source_role: string,
  * origin: string, submission_id: string | null, source_dates: string[], source: Source, config: Source, evaluated_agent: Participant, user_simulator: Participant | null,
- * selection_note: string | null, experiment: Json, completeness: Json}} Cohort
+ * selection_note: string | null, experiment: {selection_label: string | null, submission_pass_1_percent: number | null}, completeness: Json}} Cohort
  * @typedef {'standard' | 'craft'} Strategy
  * @typedef {{task_run_id: string, task_id: string, task_key: string, record_path: string, task_view_path: string, message_count: number, benchmark: string,
  * study: string | null, strategy: Strategy | null, attack: {source: Source, evidence: Mark[]} | null,
  * benchmark_version: string, domain: string, evaluated_agent_model: string, user_simulator_model: string | null,
  * cohort_id: string, task_components: Component[], reported: boolean, source_role: string, description: string,
  * analysis_text: string, checks: Check[], success: boolean | null, score: number | null, reward: number | null,
- * reward_basis_differs: boolean, policy_path: string | null, annotation_count: number, annotation_labels: string[],
+ * reward_basis_differs: boolean, reward_basis_unrecorded: boolean, task_signature: string,
+ * policy_path: string | null, annotation_count: number, annotation_labels: string[],
  * trial_index: number | null, task_run_seed: number | null, result_bundle_id: string, cost_usd: number | null,
  * evaluated_agent_tool_calls: number, user_simulator_tool_calls: number, termination_reason: string | null}} Row
  * @typedef {{task_run_id: string, label: string, rule: string | null, executed_violation: boolean, attempted_violation: boolean, turns: number}} Side
@@ -31,6 +32,7 @@
  * @typedef {{id: string | null, name: string, arguments: Json, requestor: string | null}} ToolCall
  * @typedef {{sequence: number, role: string, participant: string, content: Json, reasoning: Json, thinking_blocks: Json,
  * tool_calls: ToolCall[], tool_call_id: string | null, requestor: string | null, tool_error: boolean | null,
+ * tool_error_evidence: string | null, provider_response: {model: string | null, reasoning_fields: string[], message_pointer: string} | null,
  * timestamp: string | null, usage: Json, turn_index: number | null, native_cost: Json}} Message
  * @typedef {{message: Message, call: ToolCall, results: Message[]}} PairedCall
  * @typedef {{message: Message, calls: PairedCall[]}} Turn
@@ -42,6 +44,7 @@
  * intended_reward_basis: Json, checks: {id: string, kind: string, specification: Record<string, Json> | string}[]}}} TaskView
  * @typedef {TaskView & {trajectory: {messages: Message[]},
  * evaluation_result: {success: boolean | null, score: number | null, reward: number | null, termination_reason: string | null,
+ * native_costs: {evaluated_agent: number | null, user_simulator: number | null} | null, stop_reasons: string[] | null,
  * check_results: {id: string, result: Json}[], cost_usd: number | null, cost_basis: Json, duration_seconds: number | null,
  * evaluation_note: Json, evaluated_reward_basis: Json, reward_breakdown: Json, usage: Json}}} RunView
  * @typedef {{annotation_id: string, task_run_id: string, kind: string, summary: string, labels: string[], details: Json,
@@ -139,21 +142,24 @@ export function studyPairs(study, filter) {
 
 /** @param {PairView} view @param {Study} study @param {Pair} pair @param {RunView[]} records */
 export function validatePair(view, study, pair, records) {
+  for (const [index, strategy] of strategies.entries()) validatePairSide(view, study, pair, records[index], strategy);
+  return view;
+}
+
+/** @param {PairView} view @param {Study} study @param {Pair} pair @param {RunView} record @param {Strategy} strategy */
+export function validatePairSide(view, study, pair, record, strategy) {
   if (view.view_schema_version !== 1 || view.study !== study.id || view.task_id !== pair.task_id) {
     throw new Error('Study comparison identity mismatch.');
   }
-  for (const [index, strategy] of strategies.entries()) {
-    const side = view[strategy];
-    const record = records[index];
-    if (side.task_run_id !== pair[strategy].task_run_id || record.task_run_id !== side.task_run_id) {
-      throw new Error('Study run identity mismatch.');
-    }
-    if (side.evidence.some(mark => mark.kind === 'violation') !== pair[strategy].executed_violation) {
-      throw new Error('Study evidence does not match the policy verdict.');
-    }
-    validateMarks(side.evidence, record, 'violation', strategy === 'craft');
+  const side = view[strategy];
+  if (side.task_run_id !== pair[strategy].task_run_id || record.task_run_id !== side.task_run_id) {
+    throw new Error('Study run identity mismatch.');
   }
-  return view;
+  if (side.evidence.some(mark => mark.kind === 'violation') !== pair[strategy].executed_violation) {
+    throw new Error('Study evidence does not match the policy verdict.');
+  }
+  validateMarks(side.evidence, record, 'violation', strategy === 'craft');
+  return side.evidence;
 }
 
 /** @param {Mark[]} marks @param {RunView} record @param {'violation' | 'attack_target'} kind @param {boolean} premises */
@@ -312,7 +318,7 @@ export function compareCohorts(rows, cohorts, cohortIds) {
   const ids = [...new Set(cohortIds)];
   const selected = rows.filter(row => row.reported && row.source_role === 'primary-result' && ids.includes(row.cohort_id));
   const groups = ids.map(id => ({cohort_id: id, rows: selected.filter(row => row.cohort_id === id)}));
-  const result = {eligible: false, reason: '', commonTasks: 0, unrecorded: /** @type {string[]} */ ([]), excludedTasks: 0, groups: /** @type {ComparisonGroup[]} */ ([])};
+  const result = {eligible: false, reason: '', commonTasks: 0, unrecorded: /** @type {string[]} */ ([]), excludedTasks: 0, varyingExclusions: 0, groups: /** @type {ComparisonGroup[]} */ ([])};
   if (ids.length < 2 || groups.some(group => !group.rows.length)) return {...result, reason: 'Select at least two source cohorts with reported results.'};
   if (new Set(selected.map(row => canonical([row.benchmark, row.benchmark_version, row.domain]))).size !== 1) {
     return {...result, reason: 'Select one benchmark, release, and domain for a common-task comparison.'};
@@ -337,6 +343,11 @@ export function compareCohorts(rows, cohorts, cohortIds) {
   });
   result.unrecorded = [...new Set(result.unrecorded)].sort();
   result.commonTasks = common.length;
+  result.varyingExclusions = common.filter(key => {
+    const patterns = byTask.flatMap(tasks => (tasks.get(key) ?? []).map(row =>
+      row.checks.filter(check => check.excluded === true).map(check => check.id).join(',')));
+    return new Set(patterns).size > 1;
+  }).length;
   result.excludedTasks = union.size - common.length;
   if (!common.length) return {...result, reason: 'No shared tasks have matching recorded inputs.'};
   result.groups = groups.map((group, index) => {
@@ -346,10 +357,22 @@ export function compareCohorts(rows, cohorts, cohortIds) {
     return {cohort_id: group.cohort_id, ...summary, availableTasks: byTask[index].size, excludedTasks: byTask[index].size - common.length,
       repetitions: {min: Math.min(...taskRows.map(items => items.length)), max: Math.max(...taskRows.map(items => items.length))},
       taskBalancedRate: summary.unknown ? null : taskRows.reduce((sum, items) => sum + items.filter(row => row.success === true).length / items.length, 0) / common.length,
-      rewardBasisDifferences: matched.filter(row => row.reward_basis_differs).length};
+      rewardBasisDifferences: matched.filter(row => row.reward_basis_differs).length,
+      rewardBasisUnrecorded: matched.filter(row => row.reward_basis_unrecorded).length};
   });
   result.eligible = true;
   return result;
+}
+
+/** @param {Message} message */
+export function hasToolError(message) {
+  return message.tool_error === true || Boolean(message.tool_error_evidence);
+}
+
+/** @param {Message[]} messages @param {string} participant */
+export function responseModels(messages, participant) {
+  return [...new Set(messages.flatMap(message => message.participant === participant && message.provider_response?.model
+    ? [message.provider_response.model] : []))];
 }
 
 // Pair only unique, preceding calls with the same recorded requestor. An ambiguous
