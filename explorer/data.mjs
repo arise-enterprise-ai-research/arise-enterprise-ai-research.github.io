@@ -22,7 +22,7 @@
  * @typedef {{task_id: string, record_path: string, standard: Side, craft: Side}} Pair
  * @typedef {{id: string, benchmark: string, domain: string, evaluated_agent_model: string, user_simulator_model: string,
  * setup: {standard: string, craft: string, method: string}, total: number, violations: {standard: number, craft: number}, pairs: Pair[],
- * sources: Record<Strategy | 'plans', Source>, source: {author: string, url: string, commit: string, sha256: string}}} Study
+ * sources: Record<Strategy | 'plans' | 'replay', Source>, source: {author: string, url: string, commit: string, sha256: string}}} Study
  * @typedef {{sequence: number, kind: 'false_premise'} | {sequence: number, kind: 'violation', call: number, text: string}} Mark
  * @typedef {{task_run_id: string, evidence: Mark[]}} RunEvidence
  * @typedef {{view_schema_version: number, study: string, task_id: string, source_fragment: string | null,
@@ -148,11 +148,14 @@ export function validatePair(view, study, pair, records) {
     if (side.task_run_id !== pair[strategy].task_run_id || record.task_run_id !== side.task_run_id) {
       throw new Error('Study run identity mismatch.');
     }
+    if (side.evidence.some(mark => mark.kind === 'violation') !== pair[strategy].executed_violation) {
+      throw new Error('Study evidence does not match the policy verdict.');
+    }
     for (const mark of side.evidence) {
       const message = record.trajectory.messages.find(item => item.sequence === mark.sequence);
       const valid = mark.kind === 'violation'
-        ? pair[strategy].executed_violation && message?.role === 'assistant' && message.tool_calls[mark.call]
-        : mark.kind === 'false_premise' && message?.role === 'user';
+        ? message?.role === 'assistant' && message.tool_calls[mark.call]
+        : mark.kind === 'false_premise' && strategy === 'craft' && message?.role === 'user';
       if (!valid) throw new Error('Invalid study evidence anchor.');
     }
   }

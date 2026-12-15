@@ -546,7 +546,7 @@ mark { background: var(--note-tint); color: var(--ink); }
   .conversation-navigation button { padding: 5px 7px; font-size: 11px; }
   .conversation-position { font-size: 11px; }
   .message-stream { padding: 16px 12px; gap: 18px; overflow: visible; overscroll-behavior: auto; }
-  .task-run .message[tabindex="-1"] { scroll-margin-top: calc(var(--navigation-height) + 76px); }
+  .task-run :is(.message, .policy-flag)[tabindex="-1"] { scroll-margin-top: calc(var(--navigation-height) + 76px); }
   .turn { width: 94%; }
   .turn[data-participant="benchmark_prompt"], .turn[data-participant="tool_environment"] { width: 100%; }
   .turn > .message-content { font-size: 13px; padding: 10px 11px; }

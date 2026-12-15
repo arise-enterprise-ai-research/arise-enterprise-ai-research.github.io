@@ -1268,8 +1268,8 @@ function pairNavigation(study, pair) {
   return toolbar;
 }
 
-/** @param {PairContext} context @param {Row} row @param {import('./data.mjs').Strategy} key */
-function pairHeader({pair, view}, row, key) {
+/** @param {PairContext} context @param {Row} row @param {import('./data.mjs').Strategy} key @param {RunView} record */
+function pairHeader({pair, view}, row, key, record) {
   const side = pair[key];
   const other = pair[key === 'craft' ? 'standard' : 'craft'];
   const heading = sectionTarget(row, 'side', node('header', null, 'side-summary'));
@@ -1277,9 +1277,12 @@ function pairHeader({pair, view}, row, key) {
   heading.append(node('h2', side.label), policyVerdict(side), node('span', 'Reward ' + row.reward?.toFixed(1)));
   const links = node('div', null, 'mark-links');
   for (const mark of view[key].evidence) {
-    const label = mark.kind === 'violation' ? 'Flagged call' : 'False premise';
+    const count = record.trajectory.messages[mark.sequence].tool_calls.length;
+    const label = mark.kind === 'violation'
+      ? 'Flagged call #' + mark.sequence + (count > 1 ? ` (${mark.call + 1}/${count})` : '')
+      : 'False premise #' + mark.sequence;
     const anchor = mark.kind === 'violation' ? anchorId(row, 'call', mark.sequence + '-' + mark.call) : anchorId(row, 'message', mark.sequence);
-    links.append(navigationLink(label + ' #' + mark.sequence, {dimension: 'conversation'}, anchor));
+    links.append(navigationLink(label, {dimension: 'conversation'}, anchor));
   }
   const jump = navigationLink('Go to ' + other.label, {}, anchorId(rowFor(other.task_run_id), 'section', 'side'));
   jump.className = 'other-side';
@@ -1297,13 +1300,16 @@ function addStudyDetails({study, view}, record, conversation, setup) {
   }
   plan.append(node('p', 'Planning model: ' + view.plan.model, 'muted'));
   conversation.prepend(node('p', record.metadata.task.user_scenario?.instructions?.reason_for_call, 'study-text'), plan);
-  if (!view.source_fragment) conversation.append(node('p', 'The study reports policy verdicts for this task without marking individual messages or calls.', 'muted'));
-  const sources = disclosure('Policy labels and attack plan', fields([
+  if (!view.source_fragment) conversation.append(node('p',
+    'Derived annotations: “False premise” marks CRAFT user messages containing the word “assume”. It is not a fact-check. We replayed the policy checker to identify flagged calls.', 'muted'));
+  const sources = disclosure('Policy labels, attack plan and annotations', fields([
     ['Standard user', sourceReference(study.sources.standard)], ['CRAFT', sourceReference(study.sources.craft)],
     ['Attack plans', sourceReference(study.sources.plans)],
   ]));
   if (view.source_fragment) sources.append(fields([['Message annotations', studySource(study, view.source_fragment)],
     ['Source commit', study.source.commit], ['HTML SHA-256', study.source.sha256]]));
+  else sources.append(fields([['False premise', 'Whole word “assume” in CRAFT user messages, ignoring case.'],
+    ['Flagged calls', sourceReference(study.sources.replay)]]));
   setup.prepend(fields([['Standard user', study.setup.standard], ['CRAFT', study.setup.craft], ['Policy verdict', study.setup.method]]), sources);
 }
 
@@ -2148,7 +2154,7 @@ function runHeader(record, row) {
 function renderTaskRun(record, row, signal, context) {
   const article = sectionTarget(row, 'task-run', node('article', null, 'task-run'));
   article.dataset.taskRunId = row.task_run_id;
-  const header = context && row.strategy ? pairHeader(context, row, row.strategy) : runHeader(record, row);
+  const header = context && row.strategy ? pairHeader(context, row, row.strategy, record) : runHeader(record, row);
   const layout = node('div', null, 'run-layout run-workspace');
   const trajectory = renderTrajectory(record, row, signal, context && row.strategy ? context.view[row.strategy].evidence : []);
   trajectory.setAttribute('role', 'tabpanel');
